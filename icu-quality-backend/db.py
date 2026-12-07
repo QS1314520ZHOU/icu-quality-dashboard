@@ -1179,12 +1179,28 @@ def _collect_icu_rule_candidates(dept_codes: list, start_dt, end_dt) -> list:
             for field in ("clinicalDiagnosis", "admissionDiagnosis"):
                 val = p.get(field)
                 if val:
-                    diag_parts.append(str(val))
+                    for seg in str(val).split("|"):
+                        seg = seg.strip()
+                        if seg:
+                            diag_parts.append(seg)
+            try:
+                from config.bundle_rules import DIAG_MATCH_LIMIT
+                hist_limit = int(DIAG_MATCH_LIMIT) or 5
+            except Exception:
+                hist_limit = 5
+            hist_count = 0
             for item in (p.get("diagnosisHistoryList") or []):
-                d = item.get("diagnosis")
+                if hist_count >= hist_limit:
+                    break
+                d = item.get("diagnosis") if isinstance(item, dict) else item
                 if d:
                     diag_parts.append(str(d))
-            diagnose = " | ".join(dict.fromkeys(diag_parts))
+                    hist_count += 1
+            seen = []
+            for x in diag_parts:
+                if x and x not in seen:
+                    seen.append(x)
+            diagnose = " | ".join(seen[:hist_limit])
 
             sc_pid = str(p["_id"])
             his_pid = str(p.get("hisPid") or p.get("mrn") or "")
@@ -2998,6 +3014,7 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
     from scoring.bundle_engine import (
         judge_bundle_v3, _classify_vasopressor,
         CRYSTALLOID_KEYWORDS, COLLOID_KEYWORDS,
+        take_first_n_diagnoses, select_first_n_diagnoses,
     )
 
     if not t0:
@@ -3016,6 +3033,48 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         dc = get_client("DataCenter")["DataCenter"]
     except Exception:
         dc = None
+
+    # ---- 结构化前五条诊断（diagnosisHistoryList 唯一来源）----
+    diagnosis_history = None
+    admission_time = None
+    try:
+        from bson import ObjectId as _OID
+        try:
+            pat_doc = sc.patient.find_one(
+                {"_id": _OID(str(sc_pid))},
+                {
+                    "diagnosisHistoryList": 1,
+                    "admissionTime": 1,
+                    "icuAdmissionTime": 1,
+                    "mrn": 1,
+                    "hisPid": 1,
+                },
+            )
+        except Exception:
+            pat_doc = sc.patient.find_one(
+                {"_id": sc_pid},
+                {"diagnosisHistoryList": 1, "admissionTime": 1, "icuAdmissionTime": 1},
+            )
+        if pat_doc:
+            diagnosis_history = pat_doc.get("diagnosisHistoryList") or []
+            # 本次住院 admissionTime；缺失时不静默回退到 ICU 入科时间
+            admission_time = pat_doc.get("admissionTime")
+    except Exception as _exc:
+        logger.warning("load patient diagnosis for bundle failed sc_pid=%s: %s", sc_pid, _exc)
+
+    diagnosis_selection = select_first_n_diagnoses(
+        diagnosis_history, admission_time, t0
+    )
+    # 兼容: diagnosis_text 仍传给候选引擎等 —— 仅用结构化已选中的前五条拼接
+    if diagnosis_selection.get("diagnosis_used"):
+        diagnosis_text = " | ".join(
+            u["diagnosis"] for u in diagnosis_selection["diagnosis_used"]
+        )
+    elif diagnosis_text:
+        # 无 history/admission 时遗留字符串仍截断，但 I1 走 selection 状态（不自动阳性）
+        diagnosis_text = take_first_n_diagnoses(diagnosis_text)
+    else:
+        diagnosis_text = diagnosis_text or ""
 
     t0_1h = t0 + timedelta(hours=1)
     t0_3h = t0 + timedelta(hours=3)
@@ -3429,11 +3488,26 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
     bg_3h = _bg_first(t0_3h)
     bg_6h = _bg_first(t0_6h)
 
+    def _time_of_max(records):
+        best = None
+        for r in records:
+            if best is None or r.get('value') > best.get('value'):
+                best = r
+        return best.get('time') if best else None
+
+    def _time_of_min(records):
+        best = None
+        for r in records:
+            if best is None or r.get('value') < best.get('value'):
+                best = r
+        return best.get('time') if best else None
+
     patient_data = {
         't0': t0,
         'eval_time': eval_time,
         # 门控数据（全窗口，用于 S1-S4 / I1-I3 / K1-K2）
         'diagnosis_text': diagnosis_text,
+        'diagnosis_selection': diagnosis_selection,
         'has_antibiotic': has_antibiotic,
         'has_culture': has_culture,
         'has_vasopressor': has_vasopressor,
@@ -3447,7 +3521,9 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         'w1h': {
             'lactate_initial': lac_1h[0]['value'] if lac_1h else None,
             'lactate_max': max((x['value'] for x in lac_1h), default=None),
+            'lactate_max_time': _time_of_max(lac_1h),
             'map_min': min((x['value'] for x in map_1h), default=None),
+            'map_min_time': _time_of_min(map_1h),
             'antibiotic_time': abx_1h,
             'culture_time': blood_1h,
             'has_fluid': has_fluid_1h,
@@ -3456,7 +3532,9 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         'w3h': {
             'lactate_initial': lac_3h[0]['value'] if lac_3h else None,
             'lactate_max': max((x['value'] for x in lac_3h), default=None),
+            'lactate_max_time': _time_of_max(lac_3h),
             'map_min': min((x['value'] for x in map_3h), default=None),
+            'map_min_time': _time_of_min(map_3h),
             'antibiotic_time': abx_3h,
             'culture_time': blood_3h,
             'fluid_ml': fluid_3h_ml,
@@ -3465,7 +3543,9 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         'w6h': {
             'lactate_initial': lac_6h[0]['value'] if lac_6h else None,
             'lactate_max': max((x['value'] for x in lac_6h), default=None),
+            'lactate_max_time': _time_of_max(lac_6h),
             'map_min': min((x['value'] for x in map_6h), default=None),
+            'map_min_time': _time_of_min(map_6h),
             'antibiotic_time': abx_6h,
             'culture_time': blood_6h,
             'fluid_ml': fluid_6h_ml,
@@ -6705,16 +6785,35 @@ SEPSIS_EXAM_CODES = {
 
 
 def _patient_diagnosis_text(patient: dict) -> str:
+    """拼接诊断文本；默认只取前 DIAG_MATCH_LIMIT 条（与 I1 一致）。"""
+    try:
+        from config.bundle_rules import DIAG_MATCH_LIMIT
+        limit = int(DIAG_MATCH_LIMIT) or 5
+    except Exception:
+        limit = 5
     parts = []
     for key in ("clinicalDiagnosis", "diagnosis", "admissionDiagnosis", "dischargedDiagnosis"):
         if patient.get(key):
-            parts.append(str(patient.get(key)))
+            for seg in str(patient.get(key)).split("|"):
+                seg = seg.strip()
+                if seg:
+                    parts.append(seg)
+    hist_n = 0
     for item in patient.get("diagnosisHistoryList") or []:
+        if hist_n >= limit:
+            break
         if isinstance(item, dict):
-            parts.append(str(item.get("diagnosis") or item.get("name") or ""))
-        elif item:
-            parts.append(str(item))
-    return "；".join(p for p in parts if p)
+            d = str(item.get("diagnosis") or item.get("name") or "").strip()
+        else:
+            d = str(item).strip() if item else ""
+        if d:
+            parts.append(d)
+            hist_n += 1
+    seen = []
+    for p in parts:
+        if p and p not in seen:
+            seen.append(p)
+    return "；".join(seen[:limit])
 
 
 def _latest_numeric_bedside(db, pids: list, codes: list, start_dt, end_dt_wide) -> dict:

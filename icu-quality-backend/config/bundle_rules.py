@@ -59,6 +59,23 @@ BUNDLE_DENOM_ANCHOR = "t0"
 # 影响: off 会让任何用升压药的病人都算脓毒症
 INFECTION_GATE = "on"
 
+# ---- I1 诊断匹配：只取前 N 条诊断 ----
+# 影响: 感染关键词只在前 N 条诊断里找，避免末尾无关诊断干扰
+DIAG_MATCH_LIMIT = 5
+
+# ---- ICU-05 诊断门控规则版本（前五条 + 否定处理）----
+# 影响: 结果追溯字段 diagnosis_rule_version
+DIAG_RULE_VERSION = "1.1.0"
+
+# ---- 补液完成四态规则版本 ----
+# 影响: 结果追溯字段 inference_rule_version / fluid rule version
+FLUID_RULE_VERSION = "1.0.0"
+
+# ---- C3 补液：乳酸与血压均正常时默认达标 ----
+# True = 窗口内 C1(MAP≥70) 且 C2(乳酸<4) 均为 False 时，step3 直接 True（不看液量）
+# 影响: 抬高 1h/3h/6h 第三步达标率（血流动力学正常者不要求补液量）
+FLUID_DEFAULT_IF_NORMAL = True
+
 # ---- 第一步 A1 规则 ----
 # value_present = 取到值即达标；value_below_threshold = 值低于阈值才算达标
 # 影响: 抬高或降低第一步达标率

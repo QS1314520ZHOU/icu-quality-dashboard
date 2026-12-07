@@ -16,6 +16,7 @@ v3 判定项:
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -73,6 +74,351 @@ INFECTION_DIAG_KEYWORDS = [
     "脑膜炎", "蜂窝织炎", "脓肿", "化脓", "尿路感染", "胆管炎",
     "septic", "sepsis", "infection",
 ]
+
+# 单条诊断内分句（用于否定作用域，避免「否认糖尿病，肺部感染」误杀）
+_CLAUSE_SPLIT_RE = re.compile(r"[，,;；、]")
+
+
+def take_first_n_diagnoses(diagnosis_text: Optional[str], n: int = None) -> str:
+    """字符串路径兼容：按 | / ； / ; 分割后取前 N 条（仅用于无 history 的遗留输入）。"""
+    if n is None:
+        n = int(getattr(_br, "DIAG_MATCH_LIMIT", 5) or 5)
+    if not diagnosis_text:
+        return ""
+    parts = [p.strip() for p in re.split(r"[|；;]", str(diagnosis_text)) if p and p.strip()]
+    return " | ".join(parts[: max(0, n)])
+
+
+def _negation_keywords() -> list:
+    try:
+        from config.candidate_rules import DIAGNOSIS_NEGATIVE_KEYWORDS
+        return list(DIAGNOSIS_NEGATIVE_KEYWORDS)
+    except Exception:
+        return []
+
+
+def _clause_polarity(clause: str) -> str:
+    """单句极性: positive | negative | none。"""
+    text = (clause or "").strip()
+    if not text:
+        return "none"
+    tl = text.lower()
+    neg_hits = [kw for kw in _negation_keywords() if kw.lower() in tl]
+    inf_hits = [kw for kw in INFECTION_DIAG_KEYWORDS if kw.lower() in tl]
+    if not inf_hits and not neg_hits:
+        return "none"
+    if neg_hits and inf_hits:
+        # 否定词与感染词同句 → 该句不作为明确阳性
+        return "negative"
+    if neg_hits and not inf_hits:
+        return "negative"
+    if inf_hits:
+        return "positive"
+    return "none"
+
+
+def _matched_infection_keyword(clause: str) -> Optional[str]:
+    tl = (clause or "").lower()
+    for kw in INFECTION_DIAG_KEYWORDS:
+        if kw.lower() in tl:
+            return kw
+    return None
+
+
+def _coerce_dt(v) -> Optional[datetime]:
+    """接受 datetime 或 ISO 字符串；失败返回 None。"""
+    if isinstance(v, datetime):
+        return v.replace(tzinfo=None) if v.tzinfo else v
+    if isinstance(v, str) and v.strip():
+        s = v.strip().replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(s)
+        except ValueError:
+            for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d"):
+                try:
+                    dt = datetime.strptime(s, fmt)
+                    break
+                except ValueError:
+                    dt = None
+            if dt is None:
+                return None
+        return dt.replace(tzinfo=None) if dt.tzinfo else dt
+    return None
+
+
+def select_first_n_diagnoses(
+    history_list: Optional[list],
+    admission_time: Optional[datetime],
+    t0: Optional[datetime],
+    n: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    结构化前五条诊断（唯一正式来源: diagnosisHistoryList）。
+
+    过滤: diagnosis 非空、time 有效、admission_time <= time <= t0
+    排序: time 升序，同 time 用原数组下标作次级排序（确定性）
+    截断: 前 n 条（DIAG_MATCH_LIMIT=5）
+
+    返回含 eligible/used/excluded/evidence；关键时间缺失时不自动阳性。
+    """
+    if n is None:
+        n = int(getattr(_br, "DIAG_MATCH_LIMIT", 5) or 5)
+    version = str(getattr(_br, "DIAG_RULE_VERSION", "1.1.0"))
+    admission_time = _coerce_dt(admission_time)
+    t0 = _coerce_dt(t0)
+    base = {
+        "diagnosis_rule_version": version,
+        "diagnosis_source": "diagnosisHistoryList",
+        "diagnosis_match_limit": n,
+        "diagnosis_admission_time": admission_time.isoformat() if admission_time else None,
+        "diagnosis_t0": t0.isoformat() if t0 else None,
+        "diagnosis_eligible_count": 0,
+        "diagnosis_used_count": 0,
+        "diagnosis_matched": False,
+        "diagnosis_conflict": False,
+        "diagnosis_hits": [],
+        "diagnosis_excluded_count": 0,
+        "diagnosis_exclusion_reasons": [],
+        "diagnosis_status": "ok",
+    }
+
+    if not history_list:
+        base["diagnosis_status"] = "no_history"
+        base["diagnosis_exclusion_reasons"].append("NO_HISTORY")
+        return base
+    if admission_time is None:
+        base["diagnosis_status"] = "missing_admission_time"
+        base["diagnosis_exclusion_reasons"].append("MISSING_ADMISSION_TIME")
+        return base
+    if t0 is None:
+        base["diagnosis_status"] = "missing_t0"
+        base["diagnosis_exclusion_reasons"].append("MISSING_T0")
+        return base
+
+    eligible = []
+    excluded = 0
+    reasons = []
+    for idx, item in enumerate(history_list or []):
+        if not isinstance(item, dict):
+            excluded += 1
+            reasons.append(f"idx{idx}:NOT_DICT")
+            continue
+        dx = str(item.get("diagnosis") or item.get("name") or "").strip()
+        if not dx:
+            excluded += 1
+            reasons.append(f"idx{idx}:EMPTY_DIAGNOSIS")
+            continue
+        t = _coerce_dt(item.get("time"))
+        if t is None:
+            excluded += 1
+            reasons.append(f"idx{idx}:INVALID_TIME")
+            continue
+        if t < admission_time:
+            excluded += 1
+            reasons.append(f"idx{idx}:TIME_BEFORE_ADMISSION")
+            continue
+        if t > t0:
+            excluded += 1
+            reasons.append(f"idx{idx}:TIME_AFTER_T0")
+            continue
+        eligible.append({"index": idx, "diagnosis": dx, "time": t})
+
+    # time 升序 + 原 index 次级
+    eligible.sort(key=lambda x: (x["time"], x["index"]))
+    used = eligible[:n]
+
+    hits = []
+    has_pos = False
+    has_neg = False
+    for rank, item in enumerate(used):
+        dx = item["diagnosis"]
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(dx) if c and c.strip()] or [dx]
+        pos_in_item = False
+        neg_in_item = False
+        matched_kw = None
+        for clause in clauses:
+            pol = _clause_polarity(clause)
+            if pol == "positive":
+                pos_in_item = True
+                matched_kw = matched_kw or _matched_infection_keyword(clause)
+            elif pol == "negative":
+                if _matched_infection_keyword(clause):
+                    neg_in_item = True
+        if pos_in_item:
+            has_pos = True
+            hits.append({
+                "index": item["index"],
+                "rank": rank,
+                "diagnosis": dx,
+                "time": item["time"].isoformat(),
+                "source": "diagnosisHistoryList",
+                "matched_keyword": matched_kw,
+                "polarity": "positive",
+            })
+        elif neg_in_item:
+            has_neg = True
+            hits.append({
+                "index": item["index"],
+                "rank": rank,
+                "diagnosis": dx,
+                "time": item["time"].isoformat(),
+                "source": "diagnosisHistoryList",
+                "matched_keyword": matched_kw,
+                "polarity": "negative",
+            })
+
+    conflict = has_pos and has_neg
+    base["diagnosis_eligible_count"] = len(eligible)
+    base["diagnosis_used_count"] = len(used)
+    base["diagnosis_hits"] = hits
+    base["diagnosis_excluded_count"] = excluded
+    base["diagnosis_exclusion_reasons"] = reasons[:20]
+    base["diagnosis_conflict"] = conflict
+    base["diagnosis_matched"] = has_pos
+    base["diagnosis_used"] = [
+        {"index": u["index"], "diagnosis": u["diagnosis"], "time": u["time"].isoformat()}
+        for u in used
+    ]
+    return base
+
+
+def judge_I1_infection_diag(
+    diagnosis_text: Optional[str] = None,
+    diagnosis_selection: Optional[Dict[str, Any]] = None,
+) -> Optional[bool]:
+    """
+    I1 感染证据。
+    - 优先 diagnosis_selection（结构化前五条结果）
+    - 否则遗留字符串路径: take_first_n_diagnoses + 关键词（无否定优化，供旧测试）
+    缺失 → False（与现网一致）
+    """
+    if diagnosis_selection is not None:
+        if diagnosis_selection.get("diagnosis_status") in (
+            "missing_admission_time",
+            "missing_t0",
+            "no_history",
+        ):
+            # 关键时间/历史缺失：不自动阳性
+            return False
+        return bool(diagnosis_selection.get("diagnosis_matched"))
+
+    if not diagnosis_text:
+        return False
+    scoped = take_first_n_diagnoses(diagnosis_text)
+    if not scoped:
+        return False
+    # 遗留路径: 对每条子串做极性，避免「排除脓毒症」整串误阳性
+    parts = [p.strip() for p in re.split(r"[|；;]", scoped) if p.strip()]
+    any_pos = False
+    for part in parts:
+        clauses = [c.strip() for c in _CLAUSE_SPLIT_RE.split(part) if c.strip()] or [part]
+        for clause in clauses:
+            if _clause_polarity(clause) == "positive":
+                any_pos = True
+                break
+        if any_pos:
+            break
+    return any_pos
+
+
+def classify_fluid_completion(
+    c1: Optional[bool],
+    c2: Optional[bool],
+    c3: Optional[bool],
+    step3: Optional[bool],
+) -> str:
+    """
+    补液四态（基于既有 C1/C2/C3/step3，不重算阈值）。
+    优先级见任务书 4.4。
+    """
+    c3_actual = c3 is True
+    infer_ok = (
+        bool(getattr(_br, "FLUID_DEFAULT_IF_NORMAL", True))
+        and c1 is False
+        and c2 is False
+    )
+    if c3_actual:
+        return "ACTUAL_COMPLETED"
+    if infer_ok:
+        return "INFERRED_COMPLETED"
+    if step3 is False:
+        return "NOT_COMPLETED"
+    return "UNDETERMINED"
+
+
+def build_fluid_evidence(
+    completion: str,
+    c1: Optional[bool],
+    c2: Optional[bool],
+    c3: Optional[bool],
+    step3: Optional[bool],
+    lactate_max: Optional[float] = None,
+    lactate_time: Optional[datetime] = None,
+    map_min: Optional[float] = None,
+    map_time: Optional[datetime] = None,
+    window: Optional[str] = None,
+    t0: Optional[datetime] = None,
+    window_end: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """四态证据；不伪造 drugExe。"""
+    version = str(getattr(_br, "FLUID_RULE_VERSION", "1.0.0"))
+    lactate_normal = lactate_max is not None and lactate_max < 4
+    map_normal = map_min is not None and map_min >= 70
+
+    # same_icu_stay: 有值且时间落在 [t0, window_end] → True；有值无时间 → None；无值 → None
+    same_stay = None
+    if lactate_max is not None or map_min is not None:
+        times = [t for t in (lactate_time, map_time) if isinstance(t, datetime)]
+        if times and isinstance(t0, datetime):
+            end = window_end or t0
+            ok = True
+            for t in times:
+                tt = t.replace(tzinfo=None) if t.tzinfo else t
+                t0n = t0.replace(tzinfo=None) if t0.tzinfo else t0
+                endn = end.replace(tzinfo=None) if end.tzinfo else end
+                if tt < t0n or tt > endn:
+                    ok = False
+                    break
+            same_stay = ok
+        elif lactate_time is None and map_time is None:
+            # 查询本身已按本次 sc_pid+T0 窗口绑定 → 有值即视为本次关联
+            same_stay = True
+
+    inferred = completion == "INFERRED_COMPLETED"
+    return {
+        "fluid_completion": completion,
+        "inferred_by_normal_vitals": inferred,
+        "actual_fluid_evidence": completion == "ACTUAL_COMPLETED",
+        "fluid_completion_reason": (
+            "乳酸和MAP均正常，按本院质控规则推定补液完成"
+            if inferred
+            else "C3实际补液条件达标"
+            if completion == "ACTUAL_COMPLETED"
+            else "触发补液指征但C3未达标"
+            if completion == "NOT_COMPLETED"
+            else "乳酸或MAP缺失/无法判定"
+        ),
+        "inference_rule_id": "R-FLUID-INFER-001",
+        "inference_rule_version": version,
+        "lactate_value": lactate_max,
+        "lactate_time": lactate_time.isoformat() if isinstance(lactate_time, datetime) else None,
+        "lactate_normal_threshold": 4,
+        "lactate_unit": "mmol/L",
+        "lactate_normal": lactate_normal if lactate_max is not None else None,
+        "map_value": map_min,
+        "map_time": map_time.isoformat() if isinstance(map_time, datetime) else None,
+        "map_normal_threshold": 70,
+        "map_unit": "mmHg",
+        "map_source": "param_nibp_m",
+        "map_normal": map_normal if map_min is not None else None,
+        "window": window,
+        "t0": t0.isoformat() if isinstance(t0, datetime) else None,
+        "same_icu_stay": same_stay,
+        "c1": c1,
+        "c2": c2,
+        "c3": c3,
+        "step3": step3,
+    }
 
 # 晶体液 + 胶体液关键词
 # 删掉 氯化钠 (会命中 10% 浓钠) 和 醋酸 (会命中醋酸泼尼松)
@@ -185,15 +531,8 @@ def judge_S4_vasopressor(has_vasopressor: Optional[bool]) -> Optional[bool]:
 
 # ============================================================
 # v3 判定项：感染证据 I1-I3
+# （I1 已上移至 select_first_n_diagnoses 旁，此处仅 I2/I3）
 # ============================================================
-
-def judge_I1_infection_diag(diagnosis_text: Optional[str]) -> Optional[bool]:
-    """I1: 诊断含感染关键词 (入院/入科/病程诊断)"""
-    if not diagnosis_text:
-        return False  # 缺失处理: false
-    text_lower = diagnosis_text.lower()
-    return any(kw in text_lower for kw in INFECTION_DIAG_KEYWORDS)
-
 
 def judge_I2_antibiotic(has_antibiotic: Optional[bool]) -> Optional[bool]:
     """I2: 抗感染治疗执行 (窗口内有执行)"""
@@ -331,6 +670,13 @@ def judge_bundle_finish_v3(
     c2: Optional[bool],
     c3: Optional[bool],
     b3_reason: Optional[str] = None,
+    lactate_max: Optional[float] = None,
+    lactate_time: Optional[datetime] = None,
+    map_min: Optional[float] = None,
+    map_time: Optional[datetime] = None,
+    window: Optional[str] = None,
+    t0: Optional[datetime] = None,
+    window_end: Optional[datetime] = None,
 ) -> Dict[str, Any]:
     """
     v3 完成判定决策树。
@@ -339,6 +685,8 @@ def judge_bundle_finish_v3(
     第二步达标 = B3
     第三步达标 = (C1 或 C2) ? C3 : 视为达标
     finish = 第一步达标 AND 第二步达标 AND 第三步达标
+
+    阶段C: 在不改 step3 阈值语义前提下，输出 fluid_completion 四态与证据。
     """
     # 第一步
     step1 = a1
@@ -346,12 +694,14 @@ def judge_bundle_finish_v3(
     # 第二步
     step2 = b3
 
-    # 第三步
+    # 第三步 —— 原有逻辑保持
+    lactate_and_bp_normal = (c1 is False) and (c2 is False)
     c1_or_c2_triggered = (c1 is True) or (c2 is True)
-    if c1_or_c2_triggered:
+    if lactate_and_bp_normal and getattr(_br, "FLUID_DEFAULT_IF_NORMAL", True):
+        step3 = True
+    elif c1_or_c2_triggered:
         step3 = c3
     elif c1 is None or c2 is None:
-        # Missing evidence is not proof that the fluid trigger did not apply.
         step3 = None
     else:
         step3 = True  # 未触发视为达标
@@ -362,25 +712,31 @@ def judge_bundle_finish_v3(
     elif step1 is False or step2 is False or step3 is False:
         finish = False
     else:
-        finish = None  # 缺失数据无法判定
+        finish = None
 
-    # 原因码
     reasons = []
     if step1 is False:
         reasons.append("A1_NOT_MET")
-    # #9: b3_reason 传下去
     if step2 is False or step2 is None:
         reasons.append(b3_reason or "AB_MISSING")
-    # #9: step3 未触发时恒为 True，"if step3 is False" 必然处在触发态
     if step3 is False:
         reasons.append("FLUID_INSUFFICIENT")
-    # #9: MAP_NOT_MET 改在 c1 为 True 时单独发一码（表示 MAP 触发项成立）
     if c1 is True:
         reasons.append("MAP_NOT_MET")
 
-    # Keep window results nested.  Callers must choose a window explicitly;
-    # there is deliberately no top-level ``finish`` that can leak one window
-    # into another.
+    # 四态：严格按任务书优先级，基于原 c1/c2/c3/step3
+    fluid_completion = classify_fluid_completion(c1, c2, c3, step3)
+    fluid_evidence = build_fluid_evidence(
+        fluid_completion, c1, c2, c3, step3,
+        lactate_max=lactate_max,
+        lactate_time=lactate_time,
+        map_min=map_min,
+        map_time=map_time,
+        window=window,
+        t0=t0,
+        window_end=window_end,
+    )
+
     return {
         "finish": finish,
         "step1": step1,
@@ -388,6 +744,7 @@ def judge_bundle_finish_v3(
         "step3": step3,
         "finish_path": "triggered" if c1_or_c2_triggered else "not_triggered",
         "reasons": reasons,
+        **fluid_evidence,
     }
 
 
@@ -421,8 +778,12 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
     s3 = judge_S3_map(patient_data.get("map_min"))
     s4 = judge_S4_vasopressor(patient_data.get("has_vasopressor"))
 
-    # 感染证据 I1-I3
-    i1 = judge_I1_infection_diag(patient_data.get("diagnosis_text"))
+    # 感染证据 I1-I3（I1 使用结构化前五条或遗留字符串）
+    diagnosis_sel = patient_data.get("diagnosis_selection")
+    i1 = judge_I1_infection_diag(
+        patient_data.get("diagnosis_text"),
+        diagnosis_selection=diagnosis_sel,
+    )
     i2 = judge_I2_antibiotic(patient_data.get("has_antibiotic"))
     i3 = judge_I3_culture(patient_data.get("has_culture"))
 
@@ -438,6 +799,18 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
         "has_infection": None,
         "has_organ_dysfunction": None,
     }
+    # 诊断证据挂到 gate，便于 API/前端追溯（无 PII）
+    if diagnosis_sel:
+        for key in (
+            "diagnosis_rule_version", "diagnosis_source", "diagnosis_match_limit",
+            "diagnosis_admission_time", "diagnosis_t0",
+            "diagnosis_eligible_count", "diagnosis_used_count",
+            "diagnosis_matched", "diagnosis_conflict",
+            "diagnosis_hits", "diagnosis_excluded_count",
+            "diagnosis_exclusion_reasons", "diagnosis_status",
+        ):
+            if key in diagnosis_sel:
+                gate[key] = diagnosis_sel[key]
 
     # 器官障碍门控: S1-S4 任一成立
     has_organ_dysfunction = (s1 is True) or (s2 is True) or (s3 is True) or (s4 is True)
@@ -494,13 +867,21 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
     c1_1h = judge_C1_map_trigger(w1h.get("map_min"))
     c2_1h = judge_C2_lactate_trigger(w1h.get("lactate_max"))
     c3_1h = judge_C3_1h_fluid(w1h.get("has_fluid"))
-    result_1h = judge_bundle_finish_v3(a1_1h, b3_1h, c1_1h, c2_1h, c3_1h, b3_reason_1h)
+    result_1h = judge_bundle_finish_v3(
+        a1_1h, b3_1h, c1_1h, c2_1h, c3_1h, b3_reason_1h,
+        lactate_max=w1h.get("lactate_max"),
+        lactate_time=w1h.get("lactate_max_time") or w1h.get("lactate_time"),
+        map_min=w1h.get("map_min"),
+        map_time=w1h.get("map_min_time") or w1h.get("map_time"),
+        window="1h",
+        t0=t0,
+        window_end=t0_1h,
+    )
     result_1h.update({
         "a1": a1_1h, "b1": b1_1h, "b2": b2_1h, "b3": b3_1h,
         "c1": c1_1h, "c2": c2_1h, "c3": c3_1h,
         "t0": t0,
         "b3_reason": b3_reason_1h,
-        # 时间戳照常回填（红字展示用）
         "antibiotic_time": abx_time_1h,
         "culture_time": culture_time_1h,
         "blood_gas_time": w1h.get("blood_gas_time"),
@@ -509,7 +890,6 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
     # ---- 3h 窗口判定 ----
     abx_time_3h = w3h.get("antibiotic_time")
     culture_time_3h = w3h.get("culture_time")
-    # #5: A1_RULE 配置
     a1_3h = judge_A1_lactate_measured(w3h.get("lactate_initial"), _br.A1_RULE,
                                       w3h.get("blood_gas_time"))
     b1_3h = judge_B1_antibiotic_time(abx_time_3h) if _in_window(abx_time_3h, t0_3h) else None
@@ -518,13 +898,21 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
     c1_3h = judge_C1_map_trigger(w3h.get("map_min"))
     c2_3h = judge_C2_lactate_trigger(w3h.get("lactate_max"))
     c3_3h = judge_C3_3h_fluid(w3h.get("fluid_ml"))
-    result_3h = judge_bundle_finish_v3(a1_3h, b3_3h, c1_3h, c2_3h, c3_3h, b3_reason_3h)
+    result_3h = judge_bundle_finish_v3(
+        a1_3h, b3_3h, c1_3h, c2_3h, c3_3h, b3_reason_3h,
+        lactate_max=w3h.get("lactate_max"),
+        lactate_time=w3h.get("lactate_max_time") or w3h.get("lactate_time"),
+        map_min=w3h.get("map_min"),
+        map_time=w3h.get("map_min_time") or w3h.get("map_time"),
+        window="3h",
+        t0=t0,
+        window_end=t0_3h,
+    )
     result_3h.update({
         "a1": a1_3h, "b1": b1_3h, "b2": b2_3h, "b3": b3_3h,
         "c1": c1_3h, "c2": c2_3h, "c3": c3_3h,
         "t0": t0,
         "b3_reason": b3_reason_3h,
-        # 时间戳照常回填（红字展示用）
         "antibiotic_time": abx_time_3h,
         "culture_time": culture_time_3h,
         "blood_gas_time": w3h.get("blood_gas_time"),
@@ -543,18 +931,26 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
     b3_6h, b3_reason_6h = judge_B3_step2(b1_6h, b2_6h, abx_time_6h, culture_time_6h)
     c1_6h = judge_C1_map_trigger(w6h.get("map_min"))
     c2_6h = judge_C2_lactate_trigger(w6h.get("lactate_max"))
-    # 6h C3: 液体量 >= 1500ml (6h 窗口)
     c3_6h = judge_C3_3h_fluid(w6h.get("fluid_ml"), threshold=1500)
 
-    # 6h 完成判定: 第一步(A1) AND 第二步(B3) AND 第三步(C3)
-    # 6h 特有: 复测乳酸也算一个达标项
     has_lactate_recheck = w6h.get("has_lactate_recheck", False)
 
-    result_6h = judge_bundle_finish_v3(a1_6h, b3_6h, c1_6h, c2_6h, c3_6h, b3_reason_6h)
-    # 6h 特有: 复测乳酸是额外要求
+    result_6h = judge_bundle_finish_v3(
+        a1_6h, b3_6h, c1_6h, c2_6h, c3_6h, b3_reason_6h,
+        lactate_max=w6h.get("lactate_max"),
+        lactate_time=w6h.get("lactate_max_time") or w6h.get("lactate_time"),
+        map_min=w6h.get("map_min"),
+        map_time=w6h.get("map_min_time") or w6h.get("map_time"),
+        window="6h",
+        t0=t0,
+        window_end=t0_6h,
+    )
+    # 6h 特有: 复测乳酸是额外要求 —— 只改 finish，不改四态对 step3 的解释
     if result_6h.get("finish") is True and not has_lactate_recheck:
-        result_6h["finish"] = None  # 缺失复测乳酸，无法判定
+        result_6h["finish"] = None
         result_6h["reasons"].append("LACTATE_RECHECK_MISSING")
+        # 复测缺失导致整体无法判定时，若原为推定/实际完成，降为 UNDETERMINED 仅当 step3 仍 True 但 finish None
+        # 任务书: 不改变 step3 映射；此处仅 finish=None
     result_6h.update({
         "a1": a1_6h, "b1": b1_6h, "b2": b2_6h, "b3": b3_6h,
         "c1": c1_6h, "c2": c2_6h, "c3": c3_6h,
@@ -571,4 +967,5 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
         "bundle_3h": result_3h,
         "bundle_6h": result_6h,
         "gate": gate,
+        "diagnosis_selection": diagnosis_sel,
     }

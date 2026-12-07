@@ -26,7 +26,10 @@ def setup_module():
 def test_window_contract_has_no_ambiguous_top_level_finish():
     t0 = datetime(2026, 1, 1, 8)
     result = engine.judge_bundle_v3(_patient(t0))
-    assert set(result) == {"bundle_1h", "bundle_3h", "bundle_6h", "gate"}
+    # diagnosis_selection 为阶段C附加证据字段，不引入顶层 finish
+    assert set(result) == {
+        "bundle_1h", "bundle_3h", "bundle_6h", "gate", "diagnosis_selection"
+    }
     assert "finish" not in result
 
 
