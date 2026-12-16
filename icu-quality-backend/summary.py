@@ -125,25 +125,55 @@ def _compute_icu05(dept_codes, start, end, hour):
 
     # Step 3: Shadow 模式 — 正式分母使用 SHOCK_RULE 确认口径
     # （bundle_rules.SHOCK_RULE，当前 "or" = Sepsis-3）
-    # #fix: .get(key, {}) returns None when key exists with None value
     from config.bundle_rules import septic_shock_confirmed
     official_den_patients = [
         p for p in all_den_candidates
         if septic_shock_confirmed(p.get("v3"))
     ]
 
-    # 新口径候选分母 (影子)
-    candidate_den_patients = [
-        p for p in all_den_candidates
-        if p.get("candidate_status") != "not_candidate"
-    ]
+    # Step 3b: 严格正式状态（阶段D）
+    from scoring.formal_status import (
+        FORMAL_INCLUDED,
+        FORMAL_PENDING,
+        FORMAL_EXCLUDED,
+        FORMAL_UNKNOWN,
+        annotate_formal_status,
+    )
+    for pat in all_den_candidates:
+        annotate_formal_status(pat)
+    formal_included = [p for p in all_den_candidates if p.get("formal_status") == FORMAL_INCLUDED]
+    formal_pending = [p for p in all_den_candidates if p.get("formal_status") == FORMAL_PENDING]
+    formal_excluded = [p for p in all_den_candidates if p.get("formal_status") == FORMAL_EXCLUDED]
+    formal_unknown = [p for p in all_den_candidates if p.get("formal_status") == FORMAL_UNKNOWN]
+    no_history_n = sum(
+        1 for p in all_den_candidates
+        if any("no_history" in str(r) for r in (p.get("formal_reasons") or []))
+    )
+
+    # 旧口径候选池（仅统计展示）
+    from config.candidate_rules import (
+        CANDIDATE_INCLUDE_PENDING,
+        CANDIDATE_HIGH_ONLY,
+    )
+
+    def _legacy_candidate(p) -> bool:
+        st = p.get("candidate_status") or "not_candidate"
+        if st == "not_candidate":
+            return False
+        if CANDIDATE_HIGH_ONLY:
+            return st == "high_probability"
+        if CANDIDATE_INCLUDE_PENDING:
+            return True
+        return st in ("high_probability", "probable")
+
+    candidate_den_patients = [p for p in all_den_candidates if _legacy_candidate(p)]
 
     if CANDIDATE_ENGINE_MODE == "shadow":
-        # shadow 模式: 正式分母使用旧口径
+        # shadow: 旧 SHOCK_RULE 正式口径（兼容历史）
         qualified_den = official_den_patients
     else:
-        # active 模式: 正式分母使用候选引擎结果
-        qualified_den = candidate_den_patients
+        # active + 严格口径: 仅 INCLUDED 计入正式分母
+        qualified_den = formal_included
 
     # Step 4: 分子必须是合格分母的子集
     den_exclusion_keys = {p.get("exclusion_key") for p in qualified_den if p.get("exclusion_key")}
@@ -355,6 +385,12 @@ def _compute_icu05(dept_codes, start, end, hour):
         # 诊断统计
         "diagnosis_based_count": diagnosis_based_count,
         "candidate_den": len(candidate_den_patients),
+        # 严格正式状态（阶段D）——正式分母 = formal_included_count
+        "formal_included_count": len(formal_included),
+        "formal_pending_count": len(formal_pending),
+        "formal_excluded_count": len(formal_excluded),
+        "formal_unknown_count": len(formal_unknown),
+        "no_history_count": no_history_n,
         # Shadow 模式信息
         "candidate_mode": CANDIDATE_ENGINE_MODE,
         # 数据完整性
@@ -722,6 +758,11 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
         candidate_mode = result.pop("candidate_mode", None)
         diagnosis_based_count = result.pop("diagnosis_based_count", None)
         candidate_den = result.pop("candidate_den", None)
+        formal_included_count = result.pop("formal_included_count", None)
+        formal_pending_count = result.pop("formal_pending_count", None)
+        formal_excluded_count = result.pop("formal_excluded_count", None)
+        formal_unknown_count = result.pop("formal_unknown_count", None)
+        no_history_count = result.pop("no_history_count", None)
         # 查询三层人工覆盖计数
         override_count = 0
         try:
@@ -792,6 +833,16 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
             doc["diagnosis_based_count"] = diagnosis_based_count
         if candidate_den is not None:
             doc["candidate_den"] = candidate_den
+        if formal_included_count is not None:
+            doc["formal_included_count"] = formal_included_count
+        if formal_pending_count is not None:
+            doc["formal_pending_count"] = formal_pending_count
+        if formal_excluded_count is not None:
+            doc["formal_excluded_count"] = formal_excluded_count
+        if formal_unknown_count is not None:
+            doc["formal_unknown_count"] = formal_unknown_count
+        if no_history_count is not None:
+            doc["no_history_count"] = no_history_count
         return doc
 
     light_first = {

@@ -12,3 +12,8 @@ _p.py
 _patch*.py
 _test.ps1
 debug.log
+
+# 独立调查表工程 / 临时产物（不并入本仓库）
+icu-survey-form/
+_survey_raw.json
+test-results/

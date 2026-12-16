@@ -707,6 +707,8 @@ def _summary_row_to_api(r: dict) -> dict:
     for diag_field in ("candidate_mode", "raw_candidate_count", "high_probability_count",
                        "probable_count", "pending_review_count", "not_candidate_count",
                        "diagnosis_based_count", "candidate_den",
+                       "formal_included_count", "formal_pending_count",
+                       "formal_excluded_count", "formal_unknown_count", "no_history_count",
                        "raw_num", "raw_den", "excluded_num", "excluded_den",
                        "new_shock_count", "old_shock_count", "shock_diff"):
         if r.get(diag_field) is not None:
@@ -1475,6 +1477,23 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                 "supporting_evidence": v3.get("supporting_evidence") or (v3.get("clinical_layer") or {}).get("candidate", {}).get("supporting_evidence", []),
                 "missing_evidence": v3.get("missing_evidence") or (v3.get("clinical_layer") or {}).get("candidate", {}).get("missing_evidence", []),
                 "is_septic_shock_candidate": v3.get("is_septic_shock_candidate", False),
+                # 补液四态 + 诊断证据（阶段D前端展示）
+                "fluid_completion": v3.get("fluid_completion"),
+                "inferred_by_normal_vitals": v3.get("inferred_by_normal_vitals"),
+                "actual_fluid_evidence": v3.get("actual_fluid_evidence"),
+                "fluid_completion_reason": v3.get("fluid_completion_reason"),
+                "inference_rule_version": v3.get("inference_rule_version"),
+                "diagnosis_status": (v3.get("gate") or {}).get("diagnosis_status")
+                    or (v3.get("diagnosis_selection") or {}).get("diagnosis_status"),
+                "diagnosis_conflict": (v3.get("gate") or {}).get("diagnosis_conflict")
+                    or (v3.get("diagnosis_selection") or {}).get("diagnosis_conflict"),
+                "diagnosis_used_count": (v3.get("gate") or {}).get("diagnosis_used_count")
+                    or (v3.get("diagnosis_selection") or {}).get("diagnosis_used_count"),
+                "diagnosis_rule_version": (v3.get("gate") or {}).get("diagnosis_rule_version"),
+                "no_history": (
+                    (v3.get("gate") or {}).get("diagnosis_status") == "no_history"
+                    or (v3.get("diagnosis_selection") or {}).get("diagnosis_status") == "no_history"
+                ),
             }
 
         hour = code.split("-")[2]  # '1h', '3h', '6h'
@@ -1505,11 +1524,22 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                     "candidate_pathways": p.get("candidate_pathways") or v3.get("candidate_pathways", []),
                     "clinical_confirmation_status": p.get("clinical_confirmation_status") or v3.get("clinical_confirmation_status", "insufficient"),
                     "is_septic_shock_candidate": p.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False),
+                    "fluid_completion": v3.get("fluid_completion") or (v3.get("bundle_1h") or {}).get("fluid_completion"),
+                    "inferred_by_normal_vitals": v3.get("inferred_by_normal_vitals") or (v3.get("bundle_1h") or {}).get("inferred_by_normal_vitals"),
+                    "actual_fluid_evidence": v3.get("actual_fluid_evidence") or (v3.get("bundle_1h") or {}).get("actual_fluid_evidence"),
+                    "diagnosis_status": (v3.get("gate") or {}).get("diagnosis_status"),
+                    "diagnosis_conflict": (v3.get("gate") or {}).get("diagnosis_conflict"),
                 })
             _enrich_admission_discharge(items, dept_codes)
             for item in items:
                 if item.get("exclusion_key") in excl_map:
                     item.update({"excluded": True, **excl_map[item["exclusion_key"]]})
+                # 严格正式状态标注
+                try:
+                    from scoring.formal_status import annotate_formal_status
+                    annotate_formal_status(item)
+                except Exception:
+                    item.setdefault("formal_status", "UNKNOWN")
             return items
         else:
             items = []
@@ -1534,6 +1564,7 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                             admission_type = patient_doc.get('admissionType', '')
                 except Exception:
                     pass
+                b1 = v3.get("bundle_1h") or {}
                 items.append({
                     "detail_id": d.get("detail_id", ""),
                     "exclusion_key": d.get("exclusion_key", ""),
@@ -1552,11 +1583,34 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                     "candidate_pathways": d.get("candidate_pathways") or v3.get("candidate_pathways", []),
                     "clinical_confirmation_status": d.get("clinical_confirmation_status") or v3.get("clinical_confirmation_status", "insufficient"),
                     "is_septic_shock_candidate": d.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False),
+                    "fluid_completion": b1.get("fluid_completion") or v3.get("fluid_completion"),
+                    "inferred_by_normal_vitals": b1.get("inferred_by_normal_vitals") or v3.get("inferred_by_normal_vitals"),
+                    "actual_fluid_evidence": b1.get("actual_fluid_evidence") or v3.get("actual_fluid_evidence"),
+                    "diagnosis_status": (v3.get("gate") or {}).get("diagnosis_status"),
+                    "diagnosis_conflict": (v3.get("gate") or {}).get("diagnosis_conflict"),
+                    "diagnosis_used_count": (v3.get("gate") or {}).get("diagnosis_used_count"),
+                    "no_history": (v3.get("gate") or {}).get("diagnosis_status") == "no_history"
+                        or (v3.get("diagnosis_selection") or {}).get("diagnosis_status") == "no_history",
                 })
             _enrich_admission_discharge(items, dept_codes)
             for item in items:
                 if item.get("exclusion_key") in excl_map:
                     item.update({"excluded": True, **excl_map[item["exclusion_key"]]})
+                try:
+                    from scoring.formal_status import annotate_formal_status
+                    # item 缺 v3 完整结构时用顶层字段兜底
+                    if "v3" not in item:
+                        item["v3"] = {
+                            "candidate_status": item.get("candidate_status"),
+                            "candidate_pathways": item.get("candidate_pathways"),
+                            "gate": {
+                                "diagnosis_status": item.get("diagnosis_status"),
+                                "diagnosis_conflict": item.get("diagnosis_conflict"),
+                            },
+                        }
+                    annotate_formal_status(item)
+                except Exception:
+                    item.setdefault("formal_status", "UNKNOWN")
             return items
 
     # ---- ICU-06：抗菌药物送检率明细（含治疗/预防判定） ----
@@ -3289,6 +3343,146 @@ def save_threshold_config(payload: dict):
     _threshold_cfg_cache["data"] = None  # 失效缓存
     _threshold_cfg_cache["ts"] = 0.0
     return {"status": "ok", "count": len(cleaned)}
+
+
+# ---- 重症医学专业调查表（NCIS P01）----
+SURVEY_FORM_COLLECTION = "icu_survey_form"
+
+
+def _get_survey_collection():
+    for db_name in BED_DB_NAMES:
+        try:
+            db = get_client(db_name)[db_name]
+            return db[SURVEY_FORM_COLLECTION]
+        except Exception:
+            continue
+    return None
+
+
+def _survey_doc_id(form_id: str, dept_code: str) -> str:
+    dept = (dept_code or "all").strip() or "all"
+    return f"{form_id}|{dept}"
+
+
+@app.get("/api/survey-form")
+def get_survey_form(form_id: str = "P01", dept_code: str = "all"):
+    """
+    读取重症医学专业调查表填报数据。
+    GET /api/survey-form?form_id=P01&dept_code=all
+    """
+    coll = _get_survey_collection()
+    if coll is None:
+        return {
+            "form_id": form_id,
+            "dept_code": dept_code or "all",
+            "values": {},
+            "updated_at": None,
+            "db_ready": False,
+        }
+    try:
+        doc = coll.find_one({"_id": _survey_doc_id(form_id, dept_code)}, {"_id": 0}) or {}
+        return {
+            "form_id": form_id,
+            "dept_code": dept_code or "all",
+            "values": doc.get("values") or {},
+            "auto_sources": doc.get("auto_sources") or {},
+            "updated_at": doc.get("updated_at"),
+            "updated_by": doc.get("updated_by"),
+            "db_ready": True,
+        }
+    except Exception as e:
+        logger.warning("survey form load failed: %s", e)
+        raise HTTPException(status_code=503, detail=f"调查表读取失败: {e}")
+
+
+@app.get("/api/survey-form/autofill")
+def get_survey_autofill(period: str = "", icu_unit: str = "all", nocache: bool = False):
+    """
+    从系统质控指标自动计算调查表可回填项。
+    GET /api/survey-form/autofill?period=2026-11&icu_unit=all&nocache=true
+    period 缺省取当前月；nocache=true 跳过 5 分钟结果缓存。
+    """
+    import re as _re
+    if not period:
+        period = datetime.utcnow().strftime("%Y-%m")
+    if not _re.fullmatch(r"\d{4}-(0[1-9]|1[0-2])", period or ""):
+        raise HTTPException(status_code=400, detail="period 须为 YYYY-MM 格式")
+    try:
+        from survey_autofill import build_autofill
+        return build_autofill(period, icu_unit or "all", nocache=bool(nocache))
+    except Exception as e:
+        logger.error("survey autofill failed: %s", e, exc_info=True)
+        raise HTTPException(status_code=500, detail=f"自动填充失败: {e}")
+
+
+@app.post("/api/survey-form")
+def post_survey_form(payload: dict):
+    """
+    保存重症医学专业调查表。
+    Body: {
+      "form_id": "P01",
+      "dept_code": "all",  # 可选
+      "values": { "P01.S1.I001": "是", "P01.S2.I001": 120, ... },
+      "updated_by": "张三"  # 可选
+    }
+    """
+    form_id = str(payload.get("form_id") or "P01").strip() or "P01"
+    dept_code = str(payload.get("dept_code") or "all").strip() or "all"
+    values = payload.get("values")
+    if not isinstance(values, dict):
+        raise HTTPException(status_code=400, detail="values 须为对象")
+
+    cleaned = {}
+    for k, v in values.items():
+        key = str(k).strip()
+        if not key:
+            continue
+        # 仅保留字符串/数值/布尔；其它类型转字符串
+        if v is None:
+            cleaned[key] = ""
+        elif isinstance(v, bool):
+            cleaned[key] = v
+        elif isinstance(v, (int, float)):
+            cleaned[key] = v
+        else:
+            s = str(v).strip()
+            # 数值尽量还原为 number，便于后续统计
+            try:
+                if s != "" and ("." in s or s.replace("-", "", 1).isdigit()):
+                    cleaned[key] = float(s) if "." in s else int(s)
+                else:
+                    cleaned[key] = s
+            except (TypeError, ValueError):
+                cleaned[key] = s
+
+    doc = {
+        "_id": _survey_doc_id(form_id, dept_code),
+        "form_id": form_id,
+        "dept_code": dept_code,
+        "values": cleaned,
+        "auto_sources": payload.get("auto_sources") if isinstance(payload.get("auto_sources"), dict) else {},
+        "updated_by": str(payload.get("updated_by") or "").strip(),
+        "updated_at": datetime.utcnow(),
+    }
+    coll = _get_survey_collection()
+    if coll is None:
+        raise HTTPException(status_code=503, detail="调查表写入失败：数据库不可用")
+    try:
+        coll.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+    except Exception as e:
+        logger.warning("survey form save failed: %s", e)
+        raise HTTPException(status_code=503, detail=f"调查表写入失败: {e}")
+
+    filled = sum(1 for v in cleaned.values() if v not in ("", None))
+    return {
+        "status": "ok",
+        "success": True,
+        "form_id": form_id,
+        "dept_code": dept_code,
+        "count": len(cleaned),
+        "filled": filled,
+        "updated_at": doc["updated_at"].isoformat(),
+    }
 
 
 # ============================================================

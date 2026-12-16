@@ -27,6 +27,17 @@ LACTATE_BORDERLINE = 2.0  # 边界值
 # 候选引擎模式: shadow=影子运行(不改变正式报表) | active=正式启用
 CANDIDATE_ENGINE_MODE = "active"
 
+# ---- 正式分母是否纳入 pending_review ----
+# False（默认）= 仅 high_probability + probable 进分母，缩小分母
+# True         = 任意非 not_candidate 都进分母（含证据不完整的 pending，分母偏大）
+# 影响: summary._compute_icu05 的 qualified_den；改后需重建当月 ICU-05 汇总
+CANDIDATE_INCLUDE_PENDING = False
+
+# 仅 high_probability 进分母（更严，分母最小）；优先级高于 INCLUDE_PENDING
+# True 时忽略 probable / pending
+CANDIDATE_HIGH_ONLY = False
+
+
 # 候选通道优先级 (高优先级通道覆盖低优先级)
 CHANNEL_PRIORITY = {
     "diagnosis": 1,       # 通道A: 明确诊断

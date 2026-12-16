@@ -102,6 +102,8 @@
     <!-- P2: 结论筛选 chips（ICU-05） -->
     <div v-if="isIcu05 && activeData.patients?.length" class="chip-bar">
       <button :class="['chip', { on: !verdictFilter }]" @click="setVerdictFilter(null)">全部 {{ chipCounts.all }}</button>
+      <button v-if="chipCounts.included" :class="['chip', 'chip-done', { on: verdictFilter === 'included' }]"
+              @click="setVerdictFilter('included')">正式纳入 {{ chipCounts.included }}</button>
       <button v-if="chipCounts.failed" :class="['chip', 'chip-fail', { on: verdictFilter === 'failed' }]"
               @click="setVerdictFilter('failed')">未达标 {{ chipCounts.failed }}</button>
       <button v-if="chipCounts.uncertain" :class="['chip', 'chip-miss', { on: verdictFilter === 'uncertain' }]"
@@ -110,6 +112,26 @@
               @click="setVerdictFilter('pending')">待复核 {{ chipCounts.pending }}</button>
       <button v-if="chipCounts.excluded" :class="['chip', 'chip-excl', { on: verdictFilter === 'excluded' }]"
               @click="setVerdictFilter('excluded')">已排除 {{ chipCounts.excluded }}</button>
+      <button v-if="chipCounts.unknown" :class="['chip', 'chip-miss', { on: verdictFilter === 'unknown' }]"
+              @click="setVerdictFilter('unknown')">状态异常 {{ chipCounts.unknown }}</button>
+      <span class="chip-sep"></span>
+      <button v-if="chipCounts.fluidActual" :class="['chip', 'chip-done', { on: verdictFilter === 'fluid_actual' }]"
+              @click="setVerdictFilter('fluid_actual')">补液实际 {{ chipCounts.fluidActual }}</button>
+      <button v-if="chipCounts.fluidInferred" :class="['chip', 'chip-pending', { on: verdictFilter === 'fluid_inferred' }]"
+              @click="setVerdictFilter('fluid_inferred')">补液推定 {{ chipCounts.fluidInferred }}</button>
+      <button v-if="chipCounts.fluidNot" :class="['chip', 'chip-fail', { on: verdictFilter === 'fluid_not' }]"
+              @click="setVerdictFilter('fluid_not')">补液未完成 {{ chipCounts.fluidNot }}</button>
+      <button v-if="chipCounts.fluidUnd" :class="['chip', 'chip-miss', { on: verdictFilter === 'fluid_und' }]"
+              @click="setVerdictFilter('fluid_und')">补液无法判定 {{ chipCounts.fluidUnd }}</button>
+    </div>
+
+    <!-- ICU-05 统计口径说明 -->
+    <div v-if="isIcu05" class="scope-note">
+      <b>正式口径：</b>正式分母仅含 <b>正式纳入(INCLUDED)</b>；
+      待复核/已排除/状态异常均不计入正式分母并单独统计。
+      no_history 表示诊断 history 字段缺失，<b>不等于无感染诊断</b>，仍走 I1/I2/I3。
+      补液「推定完成」为管理口径，<b>不代表存在真实补液执行记录</b>。
+      <span v-if="formalStatsText" class="scope-stats">{{ formalStatsText }}</span>
     </div>
 
     <div v-if="activeData.loading" class="loading">明细加载中...</div>
@@ -285,27 +307,60 @@ function clearFilters() {
 
 const chipCounts = computed(() => {
   const list = activeData.value?.patients || [];
-  const c = { all: list.length, failed: 0, uncertain: 0, pending: 0, excluded: 0 };
+  const c = {
+    all: list.length, failed: 0, uncertain: 0, pending: 0, excluded: 0,
+    included: 0, unknown: 0,
+    fluidActual: 0, fluidInferred: 0, fluidNot: 0, fluidUnd: 0,
+  };
   for (const p of list) {
-    if (p.excluded) { c.excluded++; continue; }
-    const v3 = p.v3 || {};
+    const fs = p.formal_status
+    if (fs === 'INCLUDED') c.included++
+    else if (fs === 'PENDING_REVIEW') c.pending++
+    else if (fs === 'EXCLUDED') c.excluded++
+    else if (fs === 'UNKNOWN') c.unknown++
+    else {
+      // 兼容未标注 formal_status 的旧数据
+      if (p.excluded) c.excluded++
+      else if (p.candidate_status === 'pending_review') c.pending++
+    }
+
+    const fc = p.fluid_completion || (p.v3 && p.v3.fluid_completion) || ''
+    if (fc === 'ACTUAL_COMPLETED') c.fluidActual++
+    else if (fc === 'INFERRED_COMPLETED') c.fluidInferred++
+    else if (fc === 'NOT_COMPLETED') c.fluidNot++
+    else if (fc === 'UNDETERMINED') c.fluidUnd++
+
+    const v3 = p.v3 || {}
     if (v3.finish === false) c.failed++;
     else if (v3.finish == null && (v3.t0 || v3.reason)) c.uncertain++;
-    if (p.candidate_status === 'pending_review') c.pending++;
   }
   return c;
 });
+
+const formalStatsText = computed(() => {
+  const list = activeData.value?.patients || []
+  if (!list.length) return ''
+  const c = chipCounts.value
+  return `当前列表：纳入 ${c.included} · 待复核 ${c.pending} · 排除 ${c.excluded} · 异常 ${c.unknown}`
+})
 
 function matchVerdict(p) {
   const f = verdictFilter.value;
   if (!f) return true;
   const v3 = p.v3 || {};
-  if (f === 'excluded') return !!p.excluded;
+  if (f === 'excluded') return p.formal_status === 'EXCLUDED' || !!p.excluded;
+  if (f === 'included') return p.formal_status === 'INCLUDED';
+  if (f === 'unknown') return p.formal_status === 'UNKNOWN';
   if (f === 'shock') return v3.k1 === true && v3.k2 === true;
   if (f === 'done') return v3.finish === true;
   if (f === 'failed') return v3.finish === false;
   if (f === 'uncertain') return v3.finish == null && (v3.t0 || v3.reason);
-  if (f === 'pending') return p.candidate_status === 'pending_review';
+  if (f === 'pending') return p.formal_status === 'PENDING_REVIEW' || p.candidate_status === 'pending_review';
+  const fc = p.fluid_completion || v3.fluid_completion || ''
+  if (f === 'fluid_actual') return fc === 'ACTUAL_COMPLETED'
+  if (f === 'fluid_inferred') return fc === 'INFERRED_COMPLETED'
+  if (f === 'fluid_not') return fc === 'NOT_COMPLETED'
+  if (f === 'fluid_und') return fc === 'UNDETERMINED'
   return true;
 }
 function matchReason(p) {
@@ -651,6 +706,30 @@ const rowClass = (p) => {
 }
 
 .mono { font-family:monospace; color:var(--text-sub); }
+.scope-note {
+  margin: 8px 0 12px;
+  padding: 8px 12px;
+  background: var(--brand-weak);
+  border: 1px solid rgba(30,94,184,0.15);
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--text-body);
+}
+.scope-stats {
+  display: block;
+  margin-top: 4px;
+  color: var(--brand);
+  font-weight: 600;
+}
+.chip-sep {
+  display: inline-block;
+  width: 1px;
+  height: 18px;
+  background: var(--border);
+  margin: 0 4px;
+  vertical-align: middle;
+}
 .tri-list { display:flex; flex-direction:column; gap:10px; }
 .tri-card:hover { border-color:var(--border-strong); background:var(--bg-hover); }
 .tri-card { border:1px solid var(--border); border-radius:8px; background:var(--bg-surface); padding:12px 14px; }

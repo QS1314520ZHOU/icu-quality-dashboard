@@ -274,11 +274,39 @@ const CONFIRMATION_STATUS_MAP = {
   'pending_review': '待复核',
   'insufficient': '证据不足',
 }
+/* 严格正式状态（阶段D） */
+const FORMAL_STATUS_MAP = {
+  'INCLUDED': '正式纳入',
+  'PENDING_REVIEW': '待复核',
+  'EXCLUDED': '已排除',
+  'UNKNOWN': '状态异常',
+}
+const FLUID_COMPLETION_MAP = {
+  'ACTUAL_COMPLETED': '实际完成',
+  'INFERRED_COMPLETED': '推定完成',
+  'NOT_COMPLETED': '未完成',
+  'UNDETERMINED': '无法判定',
+}
 
 function resolveIcu05Cols(part, forExport = false) {
   const full = [
     COL_PATIENT_ID,
     COL_NAME,
+    { header: '正式状态', get: (p) => {
+      const st = p.formal_status || '—'
+      return FORMAL_STATUS_MAP[st] || st
+    }},
+    { header: '补液状态', get: (p) => {
+      const fc = p.fluid_completion
+        || (p.v3 && p.v3.fluid_completion)
+        || ''
+      if (!fc) return '—'
+      let label = FLUID_COMPLETION_MAP[fc] || fc
+      if (p.inferred_by_normal_vitals || (p.v3 && p.v3.inferred_by_normal_vitals)) {
+        label += '·推定'
+      }
+      return label
+    }},
     { header: '候选状态', get: (p) => {
       const status = p.candidate_status || 'not_candidate'
       const label = CANDIDATE_STATUS_MAP[status] || status
@@ -286,7 +314,8 @@ function resolveIcu05Cols(part, forExport = false) {
       const pathways = p.candidate_pathways || p.candidate_info?.candidate_pathways || []
       const pathway = pathways[0] || p.candidate_info?.pathway
       const pathwayLabel = pathway ? ` (${pathway})` : ''
-      return `${label}${pathwayLabel}`
+      const nh = (p.no_history || p.diagnosis_status === 'no_history') ? '·无history' : ''
+      return `${label}${pathwayLabel}${nh}`
     }},
     { header: '临床确认', get: (p) => {
       const status = p.clinical_confirmation_status || 'insufficient'
