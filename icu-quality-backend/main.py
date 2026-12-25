@@ -708,7 +708,14 @@ def _summary_row_to_api(r: dict) -> dict:
                        "probable_count", "pending_review_count", "not_candidate_count",
                        "diagnosis_based_count", "candidate_den",
                        "raw_num", "raw_den", "excluded_num", "excluded_den",
-                       "new_shock_count", "old_shock_count", "shock_diff"):
+                       "new_shock_count", "old_shock_count", "shock_diff",
+                       # 严格口径分项透传（人工排除后，pending 不进分母）
+                       "strictDenominator", "formalCompleted", "formalIncomplete",
+                       "pendingReview", "notEvaluable", "dataMissing",
+                       "rawDenominator", "denominatorComplete", "ruleVersion",
+                       "formalRate", "rateStatus", "unknownCompletion",
+                       "notCandidateCount", "evaluatedCount",
+                       "denominatorBasis", "denominatorIncompleteReasons"):
         if r.get(diag_field) is not None:
             result_row[diag_field] = r[diag_field]
     return result_row
@@ -2244,7 +2251,11 @@ def get_all_indicators(start: date, end: date, dept: str = "all"):
             for df in ("candidate_mode", "raw_candidate_count", "high_probability_count",
                        "probable_count", "pending_review_count", "not_candidate_count",
                        "diagnosis_based_count", "candidate_den",
-                       "old_shock_count", "new_shock_count"):
+                       "old_shock_count", "new_shock_count",
+                       "strictDenominator", "formalCompleted", "formalIncomplete",
+                       "pendingReview", "notEvaluable", "dataMissing",
+                       "rawDenominator", "denominatorComplete", "ruleVersion",
+                       "formalRate", "rateStatus"):
                 if r.get(df) is not None:
                     icu05_diag[df] = r[df]
             break
@@ -2723,11 +2734,24 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                 # 累加诊断字段
                 for df in ("raw_candidate_count", "high_probability_count", "probable_count",
                            "pending_review_count", "not_candidate_count", "diagnosis_based_count",
-                           "candidate_den", "raw_num", "raw_den", "excluded_num", "excluded_den"):
+                           "candidate_den", "raw_num", "raw_den", "excluded_num", "excluded_den",
+                           # 严格口径计数跨月累加（比率不累加，下方重算）
+                           "strictDenominator", "formalCompleted", "formalIncomplete",
+                           "pendingReview", "notEvaluable", "dataMissing",
+                           "rawDenominator", "unknownCompletion",
+                           "notCandidateCount", "evaluatedCount"):
                     if r.get(df) is not None:
                         agg[code]["diag_fields"][df] = agg[code]["diag_fields"].get(df, 0) + r[df]
                 if r.get("candidate_mode"):
                     agg[code]["diag_fields"]["candidate_mode"] = r["candidate_mode"]
+                if code.startswith("ICU-05"):
+                    # 严格分项齐全性：任一月缺失/不全则跨月不全
+                    prev_complete = agg[code]["diag_fields"].get("denominatorComplete", True)
+                    agg[code]["diag_fields"]["denominatorComplete"] = bool(
+                        prev_complete and r.get("denominatorComplete") is True
+                        and r.get("strictDenominator") is not None)
+                    if r.get("ruleVersion"):
+                        agg[code]["diag_fields"]["ruleVersion"] = r["ruleVersion"]
 
         # ICU-02/03 是时点值(人数/床位数),跨月不累加,取最后一个月
         for code in ("ICU-02", "ICU-03"):
@@ -2783,14 +2807,23 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                             # #修复: _compute_icu05 返回的键是 num/den/val（原读 numerator/denominator/value 恒为 None）
                             agg[code]["num"] += icu05_data.get("num", 0)
                             agg[code]["den"] += icu05_data.get("den", 0)
-                            agg[code]["monthly"][mon] = icu05_data.get("val", 0)
+                            agg[code]["monthly"][mon] = icu05_data.get("val")
                             for df in ("candidate_den", "high_probability_count", "probable_count",
                                        "pending_review_count", "not_candidate_count", "raw_candidate_count",
-                                       "old_shock_count", "new_shock_count"):
+                                       "old_shock_count", "new_shock_count",
+                                       "strictDenominator", "formalCompleted", "formalIncomplete",
+                                       "pendingReview", "notEvaluable", "dataMissing",
+                                       "rawDenominator", "unknownCompletion",
+                                       "notCandidateCount", "evaluatedCount"):
                                 if icu05_data.get(df) is not None:
                                     agg[code]["diag_fields"][df] = agg[code]["diag_fields"].get(df, 0) + icu05_data[df]
                             if icu05_data.get("candidate_mode"):
                                 agg[code]["diag_fields"]["candidate_mode"] = icu05_data["candidate_mode"]
+                            prev_complete = agg[code]["diag_fields"].get("denominatorComplete", True)
+                            agg[code]["diag_fields"]["denominatorComplete"] = bool(
+                                prev_complete and icu05_data.get("denominatorComplete") is True)
+                            if icu05_data.get("ruleVersion"):
+                                agg[code]["diag_fields"]["ruleVersion"] = icu05_data["ruleVersion"]
                     except Exception as e:
                         logger.warning("ICU-05-%s realtime failed for %s: %s", hour, mon, e)
 
@@ -2826,6 +2859,22 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                 val = round(v["num"] / v["den"] * 1000, 1) if v["den"] > 0 else 0
             elif v["unit"] == ":1":
                 val = round(v["num"] / v["den"], 1) if v["den"] > 0 else 0
+            elif code.startswith("ICU-05"):
+                # 严格口径：分母为 0 或分项不全时完成率不可评估，
+                # 不返回 0 冒充；分项齐全时以严格分母重算。
+                diag = v.get("diag_fields") or {}
+                if diag.get("denominatorComplete") is True and diag.get("strictDenominator"):
+                    val = round(diag["formalCompleted"] / diag["strictDenominator"] * 100, 1)
+                    diag["formalRate"] = val
+                    diag["rateStatus"] = "ok"
+                elif diag.get("denominatorComplete") is True:
+                    val = None
+                    diag["formalRate"] = None
+                    diag["rateStatus"] = "not_evaluable_zero_denominator"
+                else:
+                    val = None
+                    diag["formalRate"] = None
+                    diag["rateStatus"] = "incomplete_breakdown"
             else:
                 val = round(v["num"] / v["den"] * 100, 1) if v["den"] > 0 else 0
             row = {
@@ -2910,6 +2959,13 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                         "not_candidate_count": icu05_data.get("not_candidate_count"),
                         "raw_candidate_count": icu05_data.get("raw_candidate_count"),
                         "diagnosis_based_count": icu05_data.get("diagnosis_based_count"),
+                        **{k: icu05_data.get(k) for k in (
+                            "strictDenominator", "formalCompleted", "formalIncomplete",
+                            "pendingReview", "notEvaluable", "dataMissing",
+                            "rawDenominator", "denominatorComplete", "ruleVersion",
+                            "formalRate", "rateStatus", "unknownCompletion",
+                            "notCandidateCount", "evaluatedCount",
+                            "denominatorBasis", "denominatorIncompleteReasons")},
                     }))
             except Exception as e:
                 logger.warning("ICU-05-%s realtime compute failed: %s", hour, e)
@@ -3205,6 +3261,42 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
     }
     if reason_summary is not None:
         result["reason_summary"] = reason_summary
+    if code.startswith("ICU-05") and part == "denominator":
+        # 严格口径分项（人工排除后）：明细池含 pending_review，
+        # 分项由 scoring/strict_denominator.py 唯一计算，pending 单列。
+        try:
+            from scoring.strict_denominator import compute_strict_denominator
+            from config.candidate_rules import CANDIDATE_RULE_VERSION
+            pool = []
+            for item in items:
+                if item.get("excluded"):
+                    continue
+                v3 = item.get("v3") or {}
+                pool.append({
+                    "candidate_status": item.get("candidate_status"),
+                    "bundle_finish": v3.get("finish"),
+                    "candidate_info": {
+                        "error_code": (item.get("candidate_info") or {}).get("error_code"),
+                    },
+                })
+            strict = compute_strict_denominator(
+                pool,
+                rule_version=f"ICU-05 Bundle V3 / candidate {CANDIDATE_RULE_VERSION}",
+            )
+            for k in ("strictDenominator", "formalCompleted", "formalIncomplete",
+                      "pendingReview", "notEvaluable", "dataMissing",
+                      "rawDenominator", "denominatorComplete", "ruleVersion",
+                      "formalRate", "rateStatus", "unknownCompletion",
+                      "notCandidateCount", "evaluatedCount",
+                      "denominatorBasis", "denominatorIncompleteReasons"):
+                result[k] = strict[k]
+            result["candidate_mode"] = __import__(
+                "config.candidate_rules", fromlist=["CANDIDATE_ENGINE_MODE"]
+            ).CANDIDATE_ENGINE_MODE
+        except Exception as e:
+            logger.warning("ICU-05 strict denominator detail failed %s: %s", code, e)
+            result["denominatorComplete"] = False
+            result["rateStatus"] = "incomplete_breakdown"
     _cache_set(ck, result)
     paged = dict(result)
     paged["limit"] = limit

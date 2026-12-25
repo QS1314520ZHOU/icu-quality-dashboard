@@ -433,16 +433,19 @@ class TestShadowInvariants:
     """验证 shadow 模式下正式 num/den/rate 未被新候选改变"""
 
     def test_official_uses_old_criteria(self):
-        """正式分母使用旧口径 (K1 AND K2)"""
+        """shadow 正式分母使用旧确认口径；active 使用严格口径分项"""
         from summary import _compute_icu05
         import inspect
         source = inspect.getsource(_compute_icu05)
 
-        # 验证: shadow 模式下 qualified_den 使用 official_den_patients
+        # shadow: qualified_den 使用 official_den_patients，
+        # 其过滤条件为 septic_shock_confirmed（SHOCK_RULE 口径，
+        # K1/K2 判定在 config.bundle_rules 内，不在本函数源码中）
         assert "official_den_patients" in source
-        # 验证: official_den_patients 过滤条件是 k1 AND k2
-        assert 'k1' in source
-        assert 'k2' in source
+        assert "septic_shock_confirmed" in source
+        # active: 正式指标为严格口径（pending_review 不进分母）
+        assert "compute_strict_denominator" in source
+        assert "strictDenominator" in source
 
     def test_shadow_mode_branch_exists(self):
         """shadow 模式分支存在"""

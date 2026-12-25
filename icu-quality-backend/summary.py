@@ -89,6 +89,10 @@ def _compute_icu04(dept_codes, start, end):
 def _compute_icu05(dept_codes, start, end, hour):
     """ICU-05: Bundle完成率 (1h/3h/6h) — 使用 V2 双集合查询 + 高召回候选引擎
 
+    严格口径（已定）：pending_review 不进正式分母、单独统计；
+    active 模式正式 num/den/val 即严格口径（见 Step 5b），
+    shadow 模式旧正式口径不变、严格分项仅透传对照。
+
     Shadow 模式关键规则:
       - official_num/official_den/official_val 使用旧口径 (K1 AND K2)
       - candidate_shadow_num/candidate_shadow_den 使用候选引擎结果
@@ -155,9 +159,49 @@ def _compute_icu05(dept_codes, start, end, hour):
 
     # Step 5: 应用人工排除
     ex = apply_exclusions(f"ICU-05-{hour}", dept_codes, period, qualified_num, qualified_den)
-    num = len(ex["num_items"])
-    den = len(ex["den_items"])
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+
+    # Step 5b: 严格口径正式分母（已定临床决策）：pending_review 不进
+    # 正式分母、单独统计；分项为人工排除后口径。判定认候选/Bundle
+    # 引擎，本处只做口径分项（scoring/strict_denominator.py 唯一实现）。
+    from scoring.strict_denominator import compute_strict_denominator
+    from config.candidate_rules import CANDIDATE_RULE_VERSION
+    excluded_keys = _get_excluded_keys(f"ICU-05-{hour}", dept_codes, period)
+    post_exclusion_pool = [
+        p for p in all_den_candidates
+        if p.get("exclusion_key") not in excluded_keys
+    ]
+    # Bundle 完成状态：v3.bundle_{hour}.finish 为准；分子并集
+    # （旧确认 + 影子候选）命中者 finish 必为 True，作兜底校正。
+    finish_union_keys = {
+        p.get("exclusion_key")
+        for p in (d.get(hour_key, []) + d.get(f"shadow_{hour_key}", []))
+        if p.get("exclusion_key")
+    }
+    for pat in post_exclusion_pool:
+        v3 = pat.get("v3") or {}
+        bundle = v3.get(f"bundle_{hour}") or {}
+        finish = bundle.get("finish")
+        if finish is None and pat.get("exclusion_key") in finish_union_keys:
+            finish = True
+        pat["bundle_finish"] = finish
+    strict = compute_strict_denominator(
+        post_exclusion_pool, hour=hour,
+        rule_version=f"ICU-05 Bundle V3 / candidate {CANDIDATE_RULE_VERSION}",
+    )
+
+    if CANDIDATE_ENGINE_MODE == "shadow":
+        # shadow: 旧正式报表口径不变（候选引擎影子运行），严格分项
+        # 仅透传供对照；分母为 0 时 val=None 不可评估，不返回 0.0。
+        num = len(ex["num_items"])
+        den = len(ex["den_items"])
+        val = round(num / den * 100, 1) if den > 0 else None
+    else:
+        # active: 正式指标即严格口径。旧字段 num/den/val 含义变更：
+        # den=严格分母（不含 pending_review），num=正式完成，
+        # val=正式完成率（分母 0 或分项不全时 None，不返回 0.0）。
+        num = strict["formalCompleted"]
+        den = strict["strictDenominator"]
+        val = strict["formalRate"]
 
     # G-1: 感染部位确认计数
     site_confirmed_count = 0
@@ -263,9 +307,9 @@ def _compute_icu05(dept_codes, start, end, hour):
     shadow_num_1h = len(shadow_ex_1h["num_items"])
     shadow_num_3h = len(shadow_ex_3h["num_items"])
     shadow_num_6h = len(shadow_ex_6h["num_items"])
-    shadow_rate_1h = round(shadow_num_1h / shadow_den_1h * 100, 1) if shadow_den_1h > 0 else 0.0
-    shadow_rate_3h = round(shadow_num_3h / shadow_den_3h * 100, 1) if shadow_den_3h > 0 else 0.0
-    shadow_rate_6h = round(shadow_num_6h / shadow_den_6h * 100, 1) if shadow_den_6h > 0 else 0.0
+    shadow_rate_1h = round(shadow_num_1h / shadow_den_1h * 100, 1) if shadow_den_1h > 0 else None
+    shadow_rate_3h = round(shadow_num_3h / shadow_den_3h * 100, 1) if shadow_den_3h > 0 else None
+    shadow_rate_6h = round(shadow_num_6h / shadow_den_6h * 100, 1) if shadow_den_6h > 0 else None
 
     # Shadow excluded counts
     shadow_excluded_den_1h = shadow_ex_1h["excluded_den"]
@@ -338,6 +382,14 @@ def _compute_icu05(dept_codes, start, end, hour):
         "shadow_excluded_num_3h": shadow_excluded_num_3h,
         "shadow_excluded_den_6h": shadow_excluded_den_6h,
         "shadow_excluded_num_6h": shadow_excluded_num_6h,
+        # 严格口径分项透传（人工排除后，dashboard 契约字段）
+        **{k: strict[k] for k in (
+            "strictDenominator", "formalCompleted", "formalIncomplete",
+            "pendingReview", "notEvaluable", "dataMissing", "rawDenominator",
+            "denominatorComplete", "ruleVersion", "formalRate", "rateStatus",
+            "unknownCompletion", "notCandidateCount", "evaluatedCount",
+            "denominatorBasis", "denominatorIncompleteReasons",
+        )},
         # 其他统计
         "site_confirmed_count": site_confirmed_count,
         "site_unconfirmed_count": site_unconfirmed_count,
@@ -390,14 +442,9 @@ def _compute_icu07(dept_codes, start, end):
 EXCLUSION_COLLECTION = "icu_indicator_exclusion"
 
 
-def apply_exclusions(code, dept_codes, period, num_items, den_items):
-    # type: (str, list, str, list, list) -> dict
-    """
-    从分子/分母明细中剔除已排除的记录。
-    返回 {num_items, den_items, excluded_num, excluded_den, raw_num, raw_den}
-    """
+def _get_excluded_keys(code, dept_codes, period):
+    """人工排除键集合（与 apply_exclusions 同源，供严格分项复用）。"""
     dept_key = ",".join(dept_codes) if len(dept_codes) > 1 else dept_codes[0]
-    excluded_keys = set()
     for db_name in BED_DB_NAMES:
         try:
             db = get_client(db_name)[db_name]
@@ -406,10 +453,19 @@ def apply_exclusions(code, dept_codes, period, num_items, den_items):
                 {"dept_code": dept_key, "period": period, "code": code, "excluded": True},
                 {"exclusion_key": 1, "_id": 0},
             )
-            excluded_keys = {d["exclusion_key"] for d in docs}
-            break
+            return {d["exclusion_key"] for d in docs}
         except Exception:
             continue
+    return set()
+
+
+def apply_exclusions(code, dept_codes, period, num_items, den_items):
+    # type: (str, list, str, list, list) -> dict
+    """
+    从分子/分母明细中剔除已排除的记录。
+    返回 {num_items, den_items, excluded_num, excluded_den, raw_num, raw_den}
+    """
+    excluded_keys = _get_excluded_keys(code, dept_codes, period)
 
     raw_num = len(num_items)
     raw_den = len(den_items)
@@ -722,6 +778,17 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
         candidate_mode = result.pop("candidate_mode", None)
         diagnosis_based_count = result.pop("diagnosis_based_count", None)
         candidate_den = result.pop("candidate_den", None)
+        # 严格口径分项（ICU-05，人工排除后）随预聚合落库供列表透传
+        strict_fields = {
+            k: result.pop(k, None) for k in (
+                "strictDenominator", "formalCompleted", "formalIncomplete",
+                "pendingReview", "notEvaluable", "dataMissing",
+                "rawDenominator", "denominatorComplete", "ruleVersion",
+                "formalRate", "rateStatus", "unknownCompletion",
+                "notCandidateCount", "evaluatedCount", "denominatorBasis",
+                "denominatorIncompleteReasons",
+            )
+        }
         # 查询三层人工覆盖计数
         override_count = 0
         try:
@@ -792,6 +859,9 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
             doc["diagnosis_based_count"] = diagnosis_based_count
         if candidate_den is not None:
             doc["candidate_den"] = candidate_den
+        for k, v in strict_fields.items():
+            if v is not None:
+                doc[k] = v
         return doc
 
     light_first = {
