@@ -23,6 +23,9 @@ from starlette.responses import FileResponse, JSONResponse
 from starlette.requests import Request
 
 import llm_client
+from scoring.summary_defense import (
+    clean_dept_codes, defend_summary_row, is_dirty_dept_code,
+)
 
 logger = logging.getLogger("main")
 
@@ -569,18 +572,22 @@ def _resolve_dept_codes(icu_unit: str) -> list:
     'all' 时从数据库动态加载全部科室编码。
     """
     if icu_unit and icu_unit != "all":
-        # 直接按 code 或 name 匹配
+        # 直接按 code 或 name 匹配（名称可含中文，先查字典再判脏）
         for db_name in BED_DB_NAMES:
             try:
                 db = get_client()[db_name]
                 doc = db.department.find_one({
                     "$or": [{"code": icu_unit}, {"name": icu_unit}]
                 }, {"code": 1})
-                if doc:
+                if doc and not is_dirty_dept_code(doc.get("code")):
                     return [doc["code"]]
             except Exception:
                 continue
-        # 没匹配到，当作 code 直接使用
+        # 没匹配到：干净编码当作 code 直接使用；占位/脏串禁止作为
+        # 科室范围（M16），返回空由调用方明示未知，不猜测映射。
+        if is_dirty_dept_code(icu_unit):
+            logger.warning("拒绝脏科室编码作为查询范围")
+            return []
         return [icu_unit]
 
     # 'all'：从数据库取所有科室 code
@@ -590,8 +597,10 @@ def _resolve_dept_codes(icu_unit: str) -> list:
             db = get_client()[db_name]
             docs = list(db.department.find({}, {"code": 1, "_id": 0}))
             if docs:
-                codes = [d["code"] for d in docs]
-                break
+                # department 表含占位脏行：过滤脏编码，避免拼出脏汇总键
+                codes = clean_dept_codes([d.get("code") for d in docs])
+                if codes:
+                    break
         except Exception:
             continue
     return codes if codes else ["JJL000282", "JJL000283", "0801"]  # 最终兜底
@@ -666,7 +675,7 @@ def get_mock_base_values():
 
 def eval_status(code, val) -> str:
     cfg = INDICATORS_CONFIG.get(code)
-    if not cfg:
+    if not cfg or val is None:
         return "unknown"
     if isinstance(val, dict):
         val = val.get("3h", 75.0)
@@ -683,8 +692,10 @@ def eval_status(code, val) -> str:
 
 
 def _summary_row_to_api(r: dict) -> dict:
+    # 出口防御：脏 dept_code/零分母违规/无严格分项抑制完成率（M3）
+    r = defend_summary_row(r)
     code = r["indicator"]
-    value = r.get("value", 0)
+    value = r.get("value")
     numerator = r.get("numerator")
     denominator = r.get("denominator")
     if code in NO_DATA_INDICATORS and (numerator in (0, None)) and denominator:
@@ -715,15 +726,17 @@ def _summary_row_to_api(r: dict) -> dict:
                        "rawDenominator", "denominatorComplete", "ruleVersion",
                        "formalRate", "rateStatus", "unknownCompletion",
                        "notCandidateCount", "evaluatedCount",
-                       "denominatorBasis", "denominatorIncompleteReasons"):
+                       "denominatorBasis", "denominatorIncompleteReasons",
+                       "dataQualityIssues", "dept_code", "data_available"):
         if r.get(diag_field) is not None:
             result_row[diag_field] = r[diag_field]
     return result_row
 
 
-def _calc_value(code: str, numerator: float, denominator: float) -> float:
-    if denominator <= 0:
-        return 0.0
+def _calc_value(code: str, numerator: float, denominator: float):
+    # 分母为 0 不可评估，返回 None 不显 0%（M3）
+    if numerator is None or denominator is None or denominator <= 0:
+        return None
     if code == "ICU-11":
         return round(numerator / denominator, 2)
     if code == "ICU-18":
@@ -1066,7 +1079,9 @@ def query_trend(code: str, year: int, icu_unit: str = "all"):
     periods = [f"{year}-{m:02d}" for m in range(1, 13)]
     dept_codes = _resolve_dept_codes(icu_unit)
     rows = summary_module.read_summary(dept_codes, periods, [code])
-    by_period = {r.get("period"): r.get("value") for r in rows}
+    by_period = {
+        r.get("period"): defend_summary_row(r).get("value") for r in rows
+    }
     vals = {m: by_period.get(f"{year}-{m:02d}") for m in range(1, 13)}
 
     if code in ("ICU-05-1h", "ICU-05-3h", "ICU-05-6h") and not any(
@@ -2356,7 +2371,7 @@ def _aggregate_dashboard_rows(dept_codes: list, periods: list, icu_unit: str) ->
             den = row.get("denominator")
             agg[code]["numerator"] += num or 0
             agg[code]["denominator"] += den or 0
-            agg[code]["monthly"][period] = row.get("value")
+            agg[code]["monthly"][period] = defend_summary_row(row).get("value")
 
     for code in ("ICU-02", "ICU-03"):
         last_rows = rows_by_period.get(periods[-1], []) if periods else []
@@ -2728,9 +2743,9 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                     agg[code] = {"num": 0, "den": 0, "unit": UNIT_MAP.get(code, ""),
                                  "name": NAME_MAP.get(code, code), "monthly": {},
                                  "diag_fields": {}}
-                agg[code]["num"] += r.get("numerator", 0)
-                agg[code]["den"] += r.get("denominator", 0)
-                agg[code]["monthly"][mon] = r.get("value", 0)
+                agg[code]["num"] += r.get("numerator") or 0
+                agg[code]["den"] += r.get("denominator") or 0
+                agg[code]["monthly"][mon] = r.get("value")
                 # 累加诊断字段
                 for df in ("raw_candidate_count", "high_probability_count", "probable_count",
                            "pending_review_count", "not_candidate_count", "diagnosis_based_count",
@@ -2854,11 +2869,11 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
             if v["num"] is None or v["den"] is None:
                 val = None
             elif code == "ICU-11":
-                val = round(v["num"] / v["den"], 2) if v["den"] > 0 else 0
+                val = round(v["num"] / v["den"], 2) if v["den"] > 0 else None
             elif v["unit"] == "‰":
-                val = round(v["num"] / v["den"] * 1000, 1) if v["den"] > 0 else 0
+                val = round(v["num"] / v["den"] * 1000, 1) if v["den"] > 0 else None
             elif v["unit"] == ":1":
-                val = round(v["num"] / v["den"], 1) if v["den"] > 0 else 0
+                val = round(v["num"] / v["den"], 1) if v["den"] > 0 else None
             elif code.startswith("ICU-05"):
                 # 严格口径：分母为 0 或分项不全时完成率不可评估，
                 # 不返回 0 冒充；分项齐全时以严格分母重算。
@@ -2876,7 +2891,7 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                     diag["formalRate"] = None
                     diag["rateStatus"] = "incomplete_breakdown"
             else:
-                val = round(v["num"] / v["den"] * 100, 1) if v["den"] > 0 else 0
+                val = round(v["num"] / v["den"] * 100, 1) if v["den"] > 0 else None
             row = {
                 "code": code,
                 "name": v["name"],
@@ -3006,7 +3021,8 @@ def indicator_trend_yearly(code: str, start_year: int, end_year: int, icu_unit: 
     end_year = min(end_year, start_year + 20)  # 防护：最多 21 年
     dept_codes = _resolve_dept_codes(icu_unit)
     periods = [f"{y}-{m:02d}" for y in range(start_year, end_year + 1) for m in range(1, 13)]
-    raw = summary_module.read_summary(dept_codes, periods, [code])
+    raw = [defend_summary_row(r)
+           for r in summary_module.read_summary(dept_codes, periods, [code])]
 
     by_year: dict[int, list] = {}
     for r in raw:
@@ -3889,7 +3905,7 @@ def summary_list(dept: str = "all", start_period: str = "", end_period: str = ""
         periods = [f"{datetime.now().year}-{datetime.now().month:02d}"]
 
     rows = summary_module.read_summary(dept_codes, periods)
-    return rows
+    return [defend_summary_row(r) for r in rows]
 
 
 @app.post("/api/admin/rebuild-summary")

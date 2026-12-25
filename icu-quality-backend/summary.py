@@ -16,6 +16,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from typing import Optional
 from pymongo import MongoClient, ASCENDING
+from scoring.summary_defense import clean_dept_codes
 from db import (
     get_client, get_datacenter_client, BED_DB_NAMES, iter_bed_dbs,
     get_open_bed_count, get_occupied_bed_days, get_staff_count,
@@ -55,7 +56,7 @@ def _compute_icu01(dept_codes, start, end):
                 if total_beds > 0: break
             except Exception: continue
     den = total_beds * days
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -63,8 +64,8 @@ def _compute_icu02(dept_codes, start, end):
     """ICU-02: 医师床位比"""
     docs = sum(get_staff_count(dc, "doctor") for dc in dept_codes)
     beds = sum(get_open_bed_count(dc, start, end) for dc in dept_codes)
-    if beds == 0: beds = 20
-    val = round(docs / beds, 2) if beds > 0 else 0
+    # 床位数未知不编造分母：den=0、val=None 不可评估
+    val = round(docs / beds, 2) if beds > 0 else None
     return {"num": docs, "den": beds, "val": val, "val_type": "ratio"}
 
 
@@ -72,8 +73,7 @@ def _compute_icu03(dept_codes, start, end):
     """ICU-03: 护士床位比"""
     nurses = sum(get_staff_count(dc, "nurse") for dc in dept_codes)
     beds = sum(get_open_bed_count(dc, start, end) for dc in dept_codes)
-    if beds == 0: beds = 20
-    val = round(nurses / beds, 2) if beds > 0 else 0
+    val = round(nurses / beds, 2) if beds > 0 else None
     return {"num": nurses, "den": beds, "val": val, "val_type": "ratio"}
 
 
@@ -82,7 +82,7 @@ def _compute_icu04(dept_codes, start, end):
     d = get_icu04_apache_data(dept_codes, start, end)
     num = min(d["num_count"], d["den_count"])
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -424,7 +424,7 @@ def _compute_icu06(dept_codes, start, end):
     d = get_icu06_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -434,7 +434,7 @@ def _compute_icu07(dept_codes, start, end):
     # all_count = 实施预防的患者数；分母 = 同期在科患者数（同为人数口径）
     num = d.get("all_count", 0)
     den = _count_icu_patients(dept_codes, start, end)
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -495,7 +495,7 @@ def _compute_icu08(dept_codes, start, end):
     excluded_den = ex["excluded_den"]
     num = raw_num - excluded_num
     den = raw_den - excluded_den
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {
         "num": num, "den": den, "val": val, "val_type": "percent",
         "raw_num": raw_num, "raw_den": raw_den,
@@ -508,7 +508,7 @@ def _compute_icu09(dept_codes, start, end):
     d = get_icu09_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -517,7 +517,7 @@ def _compute_icu10(dept_codes, start, end):
     d = get_icu10_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -526,7 +526,7 @@ def _compute_icu11(dept_codes, start, end):
     d = get_icu11_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den, 2) if den > 0 else 0.0
+    val = round(num / den, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "ratio"}
 
 
@@ -535,7 +535,7 @@ def _compute_icu12(dept_codes, start, end):
     d = get_icu12_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -544,7 +544,7 @@ def _compute_icu13(dept_codes, start, end):
     d = get_icu13_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -553,7 +553,7 @@ def _compute_icu14(dept_codes, start, end):
     d = get_icu14_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -562,7 +562,7 @@ def _compute_icu15(dept_codes, start, end):
     d = get_icu15_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 1) if den > 0 else 0.0
+    val = round(num / den * 100, 1) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -571,7 +571,7 @@ def _compute_icu16(dept_codes, start, end):
     d = get_icu16_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 1000, 2) if den > 0 else 0.0
+    val = round(num / den * 1000, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "permille"}
 
 
@@ -580,7 +580,7 @@ def _compute_icu17(dept_codes, start, end):
     d = get_icu17_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 1000, 2) if den > 0 else 0.0
+    val = round(num / den * 1000, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "permille"}
 
 
@@ -589,7 +589,7 @@ def _compute_icu18(dept_codes, start, end):
     d = get_icu18_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 2) if den > 0 else 0.0
+    val = round(num / den * 100, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -598,7 +598,7 @@ def _compute_icu19(dept_codes, start, end):
     d = get_icu19_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 100, 2) if den > 0 else 0.0
+    val = round(num / den * 100, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "percent"}
 
 
@@ -607,7 +607,7 @@ def _compute_cauti(dept_codes, start, end):
     d = get_cauti_data(dept_codes, start, end)
     num = d["num_count"]
     den = d["den_count"]
-    val = round(num / den * 1000, 2) if den > 0 else 0.0
+    val = round(num / den * 1000, 2) if den > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {"num": num, "den": den, "val": val, "val_type": "permille"}
 
 
@@ -635,7 +635,7 @@ def _compute_census(dept_codes, start, end):
     c = get_patient_census(dept_codes, start, end)
     carry_in = c["carry_in"]
     total = c["total"]
-    val = round(carry_in / total * 100, 1) if total > 0 else 0.0
+    val = round(carry_in / total * 100, 1) if total > 0 else None  # 分母为 0 不可评估，不写 0%（M3）
     return {
         "num": carry_in, "den": total, "val": val, "val_type": "percent",
         "census": {
@@ -718,6 +718,12 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
         indicators = list(INDICATOR_COMPUTERS.keys()) + MOCK_INDICATORS
 
     stats = {"total": 0, "success": 0, "failed": 0, "skipped": 0, "errors": []}
+    dept_codes = clean_dept_codes(dept_codes)
+    if not dept_codes:
+        stats["errors"].append(
+            {"error": "科室编码为空或均为占位/脏值，拒绝预聚合"}
+        )
+        return stats
 
     for db_name in BED_DB_NAMES:
         try:
@@ -991,7 +997,10 @@ def _get_all_dept_codes() -> list:
             db = get_client(db_name)[db_name]
             docs = list(db.department.find({}, {"code": 1}))
             if docs:
-                return [d["code"] for d in docs]
+                # department 含占位脏行，过滤后避免拼出脏汇总键（M3/M16）
+                codes = clean_dept_codes([d.get("code") for d in docs])
+                if codes:
+                    return codes
         except Exception:
             continue
     return []
@@ -1044,7 +1053,10 @@ def rebuild_recent(months: int = 13, force: bool = False):
 # ============================================================
 
 def read_summary(dept_codes: list, periods: list, indicators: list = None) -> list:
-    """从汇总表读取聚合数据"""
+    """从汇总表读取聚合数据（脏科室编码先过滤，不查脏汇总键）"""
+    dept_codes = clean_dept_codes(dept_codes)
+    if not dept_codes:
+        return []
     for db_name in BED_DB_NAMES:
         try:
             db = get_client(db_name)[db_name]
