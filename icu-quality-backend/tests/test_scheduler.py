@@ -178,6 +178,44 @@ class TestSchedulerManager:
         result = mgr.acquire_lock("test_task")
         assert result is False
 
+    def test_acquire_lock_ensures_unique_index_before_upsert(self):
+        """全新库无唯一索引时 acquire_lock 须先自愈建索引再 upsert。
+
+        回归：test_mongo_performance.test_scheduler_lock 在全新隔离库
+        未先 ensure_scheduler_collections()，缺 task_name 唯一索引时
+        第二次 acquire_lock 的 upsert 插入重复锁并误报成功。
+        """
+        from scheduler import SchedulerManager
+
+        mock_lock_coll = MagicMock()
+        mock_lock_coll.update_one.return_value = MagicMock(upserted_id="test", modified_count=0)
+
+        mgr = SchedulerManager()
+        mgr._db = MagicMock()
+        mgr._db.__getitem__ = MagicMock(return_value=mock_lock_coll)
+
+        assert mgr.acquire_lock("test_task") is True
+
+        mock_lock_coll.create_index.assert_called_once_with(
+            [("task_name", 1)], unique=True, background=True)
+        # 建索引必须在 upsert 之前
+        call_names = [c[0] for c in mock_lock_coll.mock_calls]
+        assert call_names.index("create_index") < call_names.index("update_one")
+
+    def test_acquire_lock_fails_closed_when_index_cannot_be_ensured(self):
+        """唯一索引建不出来（如已有重复锁文档）时失败关闭，不无索引抢锁。"""
+        from scheduler import SchedulerManager
+
+        mock_lock_coll = MagicMock()
+        mock_lock_coll.create_index.side_effect = Exception("duplicate key")
+
+        mgr = SchedulerManager()
+        mgr._db = MagicMock()
+        mgr._db.__getitem__ = MagicMock(return_value=mock_lock_coll)
+
+        assert mgr.acquire_lock("test_task") is False
+        mock_lock_coll.update_one.assert_not_called()
+
     def test_release_lock(self):
         """释放锁（需要匹配 owner_token）"""
         from scheduler import SchedulerManager, LOCK_COLLECTION
