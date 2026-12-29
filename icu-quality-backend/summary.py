@@ -14,26 +14,27 @@ import logging
 logger = logging.getLogger("summary")
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
-from typing import Optional
-from pymongo import MongoClient, ASCENDING
 from scoring.summary_defense import clean_dept_codes
 from db import (
-    get_client, get_datacenter_client, BED_DB_NAMES, iter_bed_dbs,
+    get_client, BED_DB_NAMES,
     get_open_bed_count, get_occupied_bed_days, get_staff_count,
-    get_icu04_apache_data, get_bundle_data, get_bundle_data_v2, get_icu06_data, get_icu09_data, get_icu10_data,
+    get_icu04_apache_data, get_bundle_data_v2, get_icu06_data, get_icu09_data, get_icu10_data,
     get_icu11_data, get_icu12_data, get_icu13_data, get_icu14_data, get_icu15_data,
     get_icu16_data, get_icu17_data, get_icu18_data, get_icu19_data, get_cauti_data,
     get_dvt_prevention_patients, get_icu08_data,
-    get_patient_census, get_patient_census_detail,
+    get_patient_census,
     get_icu_denominator_stays,
 )
 
 # ============================================================
 # 常量
 # ============================================================
-# 必需指标列表，用于检查月度完整性
+# 必需指标列表，用于检查月度完整性。须与 INDICATOR_COMPUTERS 的
+# 实际落库 code 一一对应（ICU-05 落库为 1h/3h/6h 三行，无 "ICU-05"
+# 单行）；下方映射表定义后以其键集为准重新赋值，防两处漂移。
 REQUIRED_INDICATORS = frozenset([
-    "ICU-01", "ICU-02", "ICU-03", "ICU-04", "ICU-05",
+    "ICU-00", "ICU-01", "ICU-02", "ICU-03", "ICU-04",
+    "ICU-05-1h", "ICU-05-3h", "ICU-05-6h",
     "ICU-06", "ICU-07", "ICU-08", "ICU-09", "ICU-10",
     "ICU-11", "ICU-12", "ICU-13", "ICU-14", "ICU-15",
     "ICU-16", "ICU-17", "ICU-18", "ICU-19", "CAUTI",
@@ -94,13 +95,13 @@ def _compute_icu05(dept_codes, start, end, hour):
     shadow 模式旧正式口径不变、严格分项仅透传对照。
 
     Shadow 模式关键规则:
-      - official_num/official_den/official_val 使用旧口径 (K1 AND K2)
+      - official 旧口径使用 SHOCK_RULE 确认（当前 s3）
       - candidate_shadow_num/candidate_shadow_den 使用候选引擎结果
       - 新候选不改变正式 num/den/val
       - 新候选完成 Bundle 时能进入影子分子
 
     6h 规则:
-      - 分母与 1h/3h 共享 (K1 AND K2 在 shadow 模式)
+      - 分母与 1h/3h 共享（shadow 模式旧确认口径）
       - 分子: 3h Bundle 达标 AND 复测乳酸已做 AND 液体>=1500ml
       - #fix: 移除硬编码 None 返回，实现真实6h判定
     """
@@ -117,18 +118,23 @@ def _compute_icu05(dept_codes, start, end, hour):
     all_den_candidates = d.get("den_patients", [])
 
     for pat in all_den_candidates:
-        v3 = pat.get("v3", {})
+        v3 = pat.get("v3") or {}
         candidate_info = v3.get("candidate_info") or pat.get("candidate_info") or {}
         pat["candidate_info"] = candidate_info
-        pat["is_septic_shock_candidate"] = candidate_info.get("is_septic_shock_candidate", False)
-        pat["candidate_status"] = candidate_info.get("candidate_status", "not_candidate")
+        pat["is_septic_shock_candidate"] = candidate_info.get(
+            "is_septic_shock_candidate", pat.get("is_septic_shock_candidate", False))
+        # 状态缺失不得默认 not_candidate：那会把引擎异常/未判定病例
+        # 静默踢出严格分项且 denominatorComplete 仍为 True。保留
+        # None 交 strict_denominator 计 dataMissing 并抑制完成率。
+        pat["candidate_status"] = (
+            candidate_info.get("candidate_status") or pat.get("candidate_status"))
         pat["clinical_confirmation_status"] = candidate_info.get("clinical_confirmation_status", "insufficient")
 
     # Step 2: 候选统计
     cand_summary = compute_candidate_statistics(all_den_candidates)
 
     # Step 3: Shadow 模式 — 正式分母使用 SHOCK_RULE 确认口径
-    # （bundle_rules.SHOCK_RULE，当前 "or" = Sepsis-3）
+    # （bundle_rules.SHOCK_RULE，当前 "s3"）
     # #fix: .get(key, {}) returns None when key exists with None value
     from config.bundle_rules import septic_shock_confirmed
     official_den_patients = [
@@ -136,10 +142,12 @@ def _compute_icu05(dept_codes, start, end, hour):
         if septic_shock_confirmed(p.get("v3"))
     ]
 
-    # 新口径候选分母 (影子)
+    # 候选池（诊断口径，含 pending_review，不是正式分母）：
+    # 显式状态集合，状态缺失/未知不混入候选池计数。
     candidate_den_patients = [
         p for p in all_den_candidates
-        if p.get("candidate_status") != "not_candidate"
+        if p.get("candidate_status") in (
+            "high_probability", "probable", "pending_review")
     ]
 
     if CANDIDATE_ENGINE_MODE == "shadow":
@@ -358,7 +366,7 @@ def _compute_icu05(dept_codes, start, end, hour):
                 failed_sources.append(f"{pat_his_pid}:lab_truncated")
 
     return {
-        # 正式指标 (旧口径 K1 AND K2，shadow模式不变)
+        # 正式指标（active=严格口径；shadow=旧确认口径不变）
         "num": num, "den": den, "val": val, "val_type": "percent",
         "raw_num": ex["raw_num"], "raw_den": ex["raw_den"],
         "excluded_num": ex["excluded_num"], "excluded_den": ex["excluded_den"],
@@ -674,6 +682,9 @@ INDICATOR_COMPUTERS = {
 
 MOCK_INDICATORS = []
 NO_DATA_INDICATORS = set()
+# 完整性必需集以实际计算/落库 code 为唯一源，防手写清单漂移
+# （曾写 "ICU-05" 单行而实际落库 1h/3h/6h 三行，靠数量阈值误判完整）。
+REQUIRED_INDICATORS = frozenset(INDICATOR_COMPUTERS.keys())
 
 # ============================================================
 # 3. 汇总表结构 & 索引
@@ -689,18 +700,27 @@ SUMMARY_INDEXES = [
 ]
 
 
+def _ensure_summary_indexes(coll):
+    """确保汇总表索引存在；唯一索引建不出（如已有重复行）抛错。
+
+    upsert 幂等完全依赖 (dept_code, period, indicator) 唯一索引，
+    无索引时并发重建会插入重复行、读出口随机取行。调用方须
+    失败关闭，不得吞错继续写。
+    """
+    for keys, unique in SUMMARY_INDEXES:
+        coll.create_index(list(keys.items()), unique=unique, background=True)
+
+
 def ensure_summary_collection():
-    """创建汇总表索引（幂等）"""
+    """创建汇总表索引（幂等）；失败记日志，rebuild 时再失败关闭。"""
     for db_name in BED_DB_NAMES:
         try:
             db = get_client(db_name)[db_name]
-            coll = db[SUMMARY_COLLECTION]
-            for keys, unique in SUMMARY_INDEXES:
-                try:
-                    coll.create_index(list(keys.items()), unique=unique, background=True)
-                except Exception: pass
+            _ensure_summary_indexes(db[SUMMARY_COLLECTION])
             break
-        except Exception: continue
+        except Exception as e:
+            logger.error("[summary] ensure indexes failed on %s: %s", db_name, e)
+            continue
 
 
 # ============================================================
@@ -725,14 +745,22 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
         )
         return stats
 
+    coll = None
     for db_name in BED_DB_NAMES:
         try:
             db = get_client(db_name)[db_name]
             coll = db[SUMMARY_COLLECTION]
+            # 自愈建唯一索引（与 scheduler 锁同理）：不能只依赖启动
+            # ensure；建不出说明已有重复行需人工去重，失败关闭。
+            _ensure_summary_indexes(coll)
             break
-        except Exception: continue
-    else:
-        stats["errors"].append({"error": "No database available"})
+        except Exception as e:
+            logger.error("[summary] rebuild refused, index/db unavailable: %s", e)
+            coll = None
+            continue
+    if coll is None:
+        stats["errors"].append(
+            {"error": "No database available or summary unique index cannot be ensured"})
         return stats
 
     def _emit_progress(current_period: str = "", current_indicator: str = "", event: str = "progress"):
@@ -892,9 +920,35 @@ def rebuild_summary(dept_codes: list, periods: list, indicators: list = None,
                 if not doc.get("data_available", True):
                     stats["skipped"] = stats.get("skipped", 0) + 1
                 else:
+                    # $unset 本次未产出的可选字段：只 $set 会让旧版本
+                    # 的 strict/shadow/census 等字段残留在新行上，
+                    # 出口可能读到与本次计算不一致的旧分项。
+                    optional = (
+                        "census", "calc_version", "raw_num", "raw_den",
+                        "excluded_num", "excluded_den", "site_confirmed_count",
+                        "site_unconfirmed_count", "new_shock_count",
+                        "old_shock_count", "shock_diff", "sofa2_mean",
+                        "sofa2_scored_count", "raw_candidate_count",
+                        "high_probability_count", "probable_count",
+                        "pending_review_count", "not_candidate_count",
+                        "candidate_mode", "diagnosis_based_count",
+                        "candidate_den", "strictDenominator",
+                        "formalCompleted", "formalIncomplete", "pendingReview",
+                        "notEvaluable", "dataMissing", "rawDenominator",
+                        "denominatorComplete", "ruleVersion", "formalRate",
+                        "rateStatus", "unknownCompletion", "notCandidateCount",
+                        "evaluatedCount", "denominatorBasis",
+                        "denominatorIncompleteReasons",
+                    )
+                    unset = {k: "" for k in optional if k not in doc}
+                    # formalRate 等本次为 None 被过滤未入 doc 时，旧值
+                    # 必须清掉而非残留（见上方 strict_fields 过滤）。
+                    update = {"$set": doc}
+                    if unset:
+                        update["$unset"] = unset
                     coll.update_one(
                         {"dept_code": doc["dept_code"], "period": period, "indicator": indicator},
-                        {"$set": doc},
+                        update,
                         upsert=True,
                     )
                 stats["success"] += 1
@@ -973,17 +1027,12 @@ def find_missing_periods(dept_codes: list, periods: list) -> list:
                     logger.info("[find_missing] %s has old format (no indicator), needs rebuild", p)
                     missing.append(p)
                 else:
-                    # 有新格式记录，检查是否所有必需指标都有
-                    indicators = existing_indicators[p]
-                    if len(indicators) >= len(REQUIRED_INDICATORS):
-                        # 已完整
-                        pass
-                    else:
-                        # 检查缺失哪些指标
-                        missing_inds = REQUIRED_INDICATORS - indicators
-                        if missing_inds:
-                            logger.info("[find_missing] %s missing indicators: %s", p, missing_inds)
-                            missing.append(p)
+                    # 集合包含判定，不用数量阈值：多出旧 code 不能
+                    # 抵掉缺失的必需指标。
+                    missing_inds = REQUIRED_INDICATORS - existing_indicators[p]
+                    if missing_inds:
+                        logger.info("[find_missing] %s missing indicators: %s", p, sorted(missing_inds))
+                        missing.append(p)
             return missing
         except Exception:
             continue

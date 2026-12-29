@@ -146,10 +146,13 @@ def get_infection_site(exclusion_key: str) -> dict | None:
     coll = _get_infection_site_collection()
     if coll is None:
         return None
-    return coll.find_one(
+    doc = coll.find_one(
         {"indicator_code": "ICU-05", "exclusion_key": exclusion_key, "revoked_at": None},
-        {"_id": 0},
     )
+    if doc is not None:
+        doc = dict(doc)
+        doc["id"] = str(doc.pop("_id"))
+    return doc
 
 
 def get_infection_sites_bulk(exclusion_keys: list) -> dict:
@@ -169,7 +172,7 @@ def get_infection_sites_bulk(exclusion_keys: list) -> dict:
 def create_infection_site(doc: dict) -> dict:
     """
     创建感染部位记录。
-    #18: 原子操作 — 先插新、再撤旧，失败时回滚。
+    替换已有记录：先撤旧再插新（部分唯一索引约束），失败回滚。
     """
     from config.infection_sites import validate_site_code, validate_evidence_type
 
@@ -204,52 +207,6 @@ def create_infection_site(doc: dict) -> dict:
         "exclusion_key": doc["exclusion_key"],
         "revoked_at": None,
     })
-
-    replaced = False
-    new_id = None
-    if existing:
-        # #18: 先插新记录
-        new_doc = {
-            "indicator_code": "ICU-05",
-            "exclusion_key": doc["exclusion_key"],
-            "pid": doc.get("pid", ""),
-            "disease_id": doc.get("disease_id"),
-            "period": doc.get("period", ""),
-            "dept_code": doc.get("dept_code", ""),
-            "patient_name": doc.get("patient_name", ""),
-            "primary_site": primary_site,
-            "secondary_sites": secondary_sites,
-            "evidence_type": evidence_type,
-            "evidence_text": (doc.get("evidence_text") or "")[:500],
-            "confirmed_by": doc["confirmed_by"],
-            "confirmed_at": datetime.now(timezone.utc),
-            "revoked_at": None,
-            "revoked_by": None,
-            "superseded_by": None,
-            "source": doc.get("source", "manual"),
-        }
-        try:
-            result = coll.insert_one(new_doc)
-            new_id = result.inserted_id
-        except Exception as e:
-            # 唯一索引冲突 → 并发
-            raise RuntimeError(f"并发插入冲突: {e}")
-
-        # #18: 再撤销旧记录
-        try:
-            coll.update_one(
-                {"_id": existing["_id"]},
-                {"$set": {"revoked_at": datetime.now(timezone.utc),
-                          "superseded_by": doc.get("confirmed_by", "system")}},
-            )
-        except Exception as e:
-            # 撤销失败 → 回滚新记录
-            if new_id:
-                coll.delete_one({"_id": new_id})
-            raise RuntimeError(f"撤销旧记录失败，已回滚: {e}")
-        replaced = True
-
-    # 插入新记录
     new_doc = {
         "indicator_code": "ICU-05",
         "exclusion_key": doc["exclusion_key"],
@@ -269,9 +226,25 @@ def create_infection_site(doc: dict) -> dict:
         "superseded_by": None,
         "source": doc.get("source", "manual"),
     }
-    coll.insert_one(new_doc)
-    return {"replaced": replaced}
-
+    if not existing:
+        result = coll.insert_one(new_doc)
+        return {"replaced": False, "id": str(result.inserted_id)}
+    # 部分唯一索引 (exclusion_key, revoked_at=None) 下不能先插新
+    # 再撤旧（必冲突）；先撤旧、插新，插入失败回滚旧记录。
+    coll.update_one(
+        {"_id": existing["_id"], "revoked_at": None},
+        {"$set": {"revoked_at": datetime.now(timezone.utc),
+                  "superseded_by": doc.get("confirmed_by", "system")}},
+    )
+    try:
+        result = coll.insert_one(new_doc)
+    except Exception as e:
+        coll.update_one(
+            {"_id": existing["_id"]},
+            {"$set": {"revoked_at": None, "superseded_by": None}},
+        )
+        raise RuntimeError(f"替换感染部位失败，已回滚旧记录: {e}")
+    return {"replaced": True, "id": str(result.inserted_id)}
 
 def revoke_infection_site(record_id: str, revoked_by: str) -> dict:
     """撤销感染部位记录（只置 revoked_at，不物理删除）。"""
@@ -1547,6 +1520,23 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
             import traceback
             logger.warning("V3 judgment failed for %s: %s\n%s",
                            pat.get("mrn"), _exc, traceback.format_exc())
+            # 判定异常不得静默消失：与 candidate_info 缺失同口径，
+            # 标记 pending_review + error_code，严格分项据此抑制
+            # 完成率（denominatorComplete=False），待人工复核。
+            if not pat.get("candidate_status"):
+                pat["candidate_info"] = {
+                    "is_septic_shock_candidate": True,
+                    "candidate_status": "pending_review",
+                    "candidate_pathways": ["engine_error"],
+                    "clinical_confirmation_status": "insufficient",
+                    "candidate_reasons": ["Bundle 判定异常，需人工复核"],
+                    "missing_evidence": ["judge_exception"],
+                    "error_code": "JUDGE_EXCEPTION",
+                }
+                pat["is_septic_shock_candidate"] = True
+                pat["candidate_status"] = "pending_review"
+                pat["candidate_pathways"] = ["engine_error"]
+                pat["clinical_confirmation_status"] = "insufficient"
             continue
 
     # 重新计算分母
@@ -1557,9 +1547,12 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
     old_shock_count = sum(1 for p in result["den_patients"]
                           if _septic_shock_confirmed(p.get("v3")))
 
-    # 新口径: 候选引擎结果 → 影子分母
-    candidate_count = sum(1 for p in result["den_patients"]
-                          if p.get("candidate_status", "not_candidate") != "not_candidate")
+    # 候选池计数（含 pending_review，不是正式分母；正式分母见
+    # scoring/strict_denominator.py）。显式状态集合，状态缺失不混入。
+    candidate_count = sum(
+        1 for p in result["den_patients"]
+        if p.get("candidate_status") in (
+            "high_probability", "probable", "pending_review"))
     high_prob_count = sum(1 for p in result["den_patients"]
                           if p.get("candidate_status") == "high_probability")
     probable_count = sum(1 for p in result["den_patients"]
@@ -1578,7 +1571,8 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
             "not_candidate_count": len(result["den_patients"]) - candidate_count,
         }
     elif CANDIDATE_ENGINE_MODE == "active":
-        # active 模式: 正式分母使用候选引擎结果
+        # active: total 仅为候选池基数（含 pending_review），
+        # 不是正式分母，禁止直接作完成率分母（严格分母另算）。
         result["total"] = candidate_count
     else:
         result["total"] = old_shock_count
@@ -7243,114 +7237,6 @@ def get_patient_census_detail(dept_codes: list, start_date: str, end_date: str,
             logger.warning("DB %s failed in get_patient_census_detail: %s", db_name, _exc)
             continue
     return []
-
-
-# ============================================================
-# Stage 6: 感染部位入库 (icu_infection_site)
-# ============================================================
-
-def save_infection_site(
-    pid: str,
-    infection_site: str,
-    eval_time: datetime,
-    operator: str = "system",
-    evidence_type: str = "",
-    notes: str = "",
-    secondary_sites: list = None,
-) -> dict:
-    """
-    保存感染部位到 icu_infection_site 集合 (V3 扩展版)。
-
-    Args:
-        pid: 患者 ID
-        infection_site: 主要感染部位 (11 选 1)
-        eval_time: 评估时间
-        operator: 操作者
-        evidence_type: 证据类型 (影像学/实验室/临床/病理)
-        notes: 备注
-        secondary_sites: 次要感染部位列表
-
-    Returns:
-        {"ok": True, "id": str} 或 {"ok": False, "error": str}
-    """
-    VALID_SITES = {
-        "肺部", "腹腔", "泌尿道", "血流", "皮肤软组织",
-        "中枢神经系统", "心血管", "骨关节", "五官",
-        "其他", "不明确",
-    }
-    VALID_EVIDENCE = {"影像学", "实验室", "临床", "病理", "微生物学", ""}
-
-    if infection_site not in VALID_SITES:
-        return {"ok": False, "error": f"无效感染部位: {infection_site}"}
-    if evidence_type not in VALID_EVIDENCE:
-        return {"ok": False, "error": f"无效证据类型: {evidence_type}"}
-
-    # 验证次要感染部位
-    if secondary_sites:
-        for site in secondary_sites:
-            if site not in VALID_SITES:
-                return {"ok": False, "error": f"无效次要感染部位: {site}"}
-
-    try:
-        sc = get_client("SmartCare")["SmartCare"]
-    except Exception as exc:
-        return {"ok": False, "error": f"SmartCare 连接失败: {exc}"}
-
-    exclusion_key = build_exclusion_key(pid, eval_time)
-    doc = {
-        "pid": pid,
-        "exclusion_key": exclusion_key,
-        "infection_site": infection_site,
-        "secondary_sites": secondary_sites or [],
-        "evidence_type": evidence_type,
-        "notes": notes,
-        "eval_time": _aware(eval_time),
-        "operator": operator,
-        "created_at": datetime.now(timezone.utc),
-    }
-    try:
-        sc.icu_infection_site.update_one(
-            {"exclusion_key": exclusion_key},
-            {"$set": doc},
-            upsert=True,
-        )
-        return {"ok": True, "id": exclusion_key}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
-
-
-def get_infection_site(pid: str) -> list:
-    """
-    获取患者的感染部位记录。
-
-    Returns:
-        [{"infection_site": str, "eval_time": datetime, "operator": str}, ...]
-    """
-    try:
-        sc = get_client("SmartCare")["SmartCare"]
-    except Exception:
-        return []
-    try:
-        docs = list(sc.icu_infection_site.find(
-            {"pid": pid},
-            {"_id": 0},
-        ).sort("created_at", -1))
-        return docs
-    except Exception:
-        return []
-
-
-def delete_infection_site(pid: str, exclusion_key: str) -> dict:
-    """删除感染部位记录。"""
-    try:
-        sc = get_client("SmartCare")["SmartCare"]
-    except Exception as exc:
-        return {"ok": False, "error": f"SmartCare 连接失败: {exc}"}
-    try:
-        result = sc.icu_infection_site.delete_one({"exclusion_key": exclusion_key})
-        return {"ok": True, "deleted": result.deleted_count}
-    except Exception as exc:
-        return {"ok": False, "error": str(exc)}
 
 
 # ============================================================

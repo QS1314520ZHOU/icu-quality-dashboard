@@ -2,12 +2,11 @@
 # 打包兼容：注解延迟求值，避免 dict|None / list[str] 在 Python<3.10 导入即崩
 from __future__ import annotations
 
-from fastapi import FastAPI, BackgroundTasks, HTTPException
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 from datetime import date, datetime, timedelta
 from ai_analyzer import analyze, get_all_ai_decisions, override_ai_decision, ensure_ai_cache_collection as ensure_ai_cache
-from db import assert_db_ready, get_open_bed_count, get_occupied_bed_days, get_staff_count, get_icu04_apache_data, get_bundle_data, get_bundle_data_v2, judge_bundle_v3_for_patient, get_icu08_data, get_icu06_data, get_icu09_data, get_icu10_data, get_icu11_data, get_icu12_data, get_icu13_data, get_icu14_data, get_icu15_data, get_icu16_data, get_icu17_data, get_icu18_data, get_icu19_data, get_cauti_data, get_tri_tube_suspected_warnings, get_sepsis_alert_warnings, confirm_tri_tube_warning, get_dvt_prevention_patients, get_client, BED_DB_NAMES, PROFESSION_CN, get_patient_census, get_patient_census_detail, iter_bed_dbs, resolve_bundle_dc_pid
-import random
+from db import assert_db_ready, get_open_bed_count, get_occupied_bed_days, get_staff_count, get_icu04_apache_data, get_bundle_data_v2, judge_bundle_v3_for_patient, get_icu08_data, get_icu06_data, get_icu09_data, get_icu10_data, get_icu11_data, get_icu12_data, get_icu13_data, get_icu14_data, get_icu15_data, get_icu16_data, get_icu17_data, get_icu18_data, get_icu19_data, get_cauti_data, get_tri_tube_suspected_warnings, get_sepsis_alert_warnings, confirm_tri_tube_warning, get_dvt_prevention_patients, get_client, BED_DB_NAMES, PROFESSION_CN, get_patient_census, iter_bed_dbs, resolve_bundle_dc_pid
 import os
 import sys
 import time as time_module
@@ -73,24 +72,22 @@ def _start_scheduler():
             time_module.sleep(wait_sec)
             try:
                 logger.info("[scheduler] Starting daily rebuild at %s", datetime.now())
-                from scheduler import scheduler as sched_mgr
+                from scheduler import scheduler as sched_mgr, SUMMARY_REBUILD_LOCK
 
-                # 获取分布式锁
-                if not sched_mgr.acquire_lock("daily_rebuild"):
-                    logger.warning("[scheduler] Cannot acquire lock, skip daily rebuild")
-                    continue
-
-                task_id = None
-                try:
-                    task_id = sched_mgr.record_start("daily_rebuild", periods=[], extra_info={"trigger": "cron"})
-                    stats = summary_module.rebuild_recent(months=13)
-                    sched_mgr.record_finish(task_id, status="completed", stats=stats)
-                except Exception as e:
-                    logger.error("[scheduler] Daily rebuild failed: %s\n%s", e, traceback.format_exc())
-                    if task_id:
-                        sched_mgr.record_finish(task_id, status="failed", error=str(e))
-                finally:
-                    sched_mgr.release_lock("daily_rebuild")
+                # 统一重建锁（与手动/刷新/启动补算互斥）+ 心跳续期
+                with sched_mgr.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+                    if not acquired:
+                        logger.warning("[scheduler] Cannot acquire lock, skip daily rebuild")
+                        continue
+                    task_id = None
+                    try:
+                        task_id = sched_mgr.record_start("daily_rebuild", periods=[], extra_info={"trigger": "cron"})
+                        stats = summary_module.rebuild_recent(months=13)
+                        sched_mgr.record_finish(task_id, status="completed", stats=stats)
+                    except Exception as e:
+                        logger.error("[scheduler] Daily rebuild failed: %s\n%s", e, traceback.format_exc())
+                        if task_id:
+                            sched_mgr.record_finish(task_id, status="failed", error=str(e))
             except Exception as e:
                 logger.error("[scheduler] Scheduler error: %s", e)
 
@@ -116,54 +113,52 @@ def _startup_completeness_check():
             logger.warning("[startup] No dept codes found, skipping completeness check")
             return
 
-        # 获取分布式锁
-        if not sched_mgr.acquire_lock("startup_rebuild"):
-            logger.warning("[startup] Cannot acquire lock, skip rebuild")
-            return
-
-        task_id = None
-        try:
-            # 检查最近13个月完整性
-            periods = summary_module._natural_months_back(13)
-            historical_periods = periods[:-1]
-            current_period = periods[-1]
-
-            # 历史月份只补缺失，当前月每天强制重算
-            missing_historical = summary_module.find_missing_periods(dept_codes, historical_periods)
-
-            # 当前月始终加入重算列表
-            periods_to_rebuild = list(dict.fromkeys(missing_historical + [current_period]))
-
-            if not periods_to_rebuild:
-                logger.info("[startup] All %d periods complete, no rebuild needed", len(periods))
-                task_id = sched_mgr.record_start("startup_check", periods, extra_info={"trigger": "startup"})
-                sched_mgr.record_finish(task_id, status="completed", stats={"skipped": len(periods), "missing": 0})
+        from scheduler import SUMMARY_REBUILD_LOCK
+        with sched_mgr.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+            if not acquired:
+                logger.warning("[startup] Cannot acquire lock, skip rebuild")
                 return
-
-            logger.info("[startup] %d periods to rebuild: %s (historical missing: %d, current month: %s)",
-                         len(periods_to_rebuild), periods_to_rebuild, len(missing_historical), current_period)
-            task_id = sched_mgr.record_start("startup_rebuild", periods_to_rebuild, extra_info={"trigger": "startup"})
-            stats = summary_module.rebuild_summary(dept_codes, periods_to_rebuild)
-            sched_mgr.record_finish(task_id, status="completed", stats=stats)
-            logger.info("[startup] Rebuild completed: %d/%d success", stats["success"], stats["total"])
-
-            # 同时补算明细缓存
+            task_id = None
             try:
-                detail_stats = rebuild_detail_cache(dept_codes, periods_to_rebuild)
-                logger.info("[startup] Detail cache rebuild: %d/%d success",
-                             detail_stats["success"], detail_stats["total"])
+                # 检查最近13个月完整性
+                periods = summary_module._natural_months_back(13)
+                historical_periods = periods[:-1]
+                current_period = periods[-1]
+
+                # 历史月份只补缺失，当前月每天强制重算
+                missing_historical = summary_module.find_missing_periods(dept_codes, historical_periods)
+
+                # 当前月始终加入重算列表
+                periods_to_rebuild = list(dict.fromkeys(missing_historical + [current_period]))
+
+                if not periods_to_rebuild:
+                    logger.info("[startup] All %d periods complete, no rebuild needed", len(periods))
+                    task_id = sched_mgr.record_start("startup_check", periods, extra_info={"trigger": "startup"})
+                    sched_mgr.record_finish(task_id, status="completed", stats={"skipped": len(periods), "missing": 0})
+                    return
+
+                logger.info("[startup] %d periods to rebuild: %s (historical missing: %d, current month: %s)",
+                             len(periods_to_rebuild), periods_to_rebuild, len(missing_historical), current_period)
+                task_id = sched_mgr.record_start("startup_rebuild", periods_to_rebuild, extra_info={"trigger": "startup"})
+                stats = summary_module.rebuild_summary(dept_codes, periods_to_rebuild)
+                sched_mgr.record_finish(task_id, status="completed", stats=stats)
+                logger.info("[startup] Rebuild completed: %d/%d success", stats["success"], stats["total"])
+
+                # 同时补算明细缓存
+                try:
+                    detail_stats = rebuild_detail_cache(dept_codes, periods_to_rebuild)
+                    logger.info("[startup] Detail cache rebuild: %d/%d success",
+                                 detail_stats["success"], detail_stats["total"])
+                except Exception as e:
+                    logger.warning("[startup] Detail cache rebuild failed: %s", e)
+
+                # 清理进程内缓存
+                _cache_clear()
+
             except Exception as e:
-                logger.warning("[startup] Detail cache rebuild failed: %s", e)
-
-            # 清理进程内缓存
-            _cache_clear()
-
-        except Exception as e:
-            logger.error("[startup] Rebuild failed: %s\n%s", e, traceback.format_exc())
-            if task_id:
-                sched_mgr.record_finish(task_id, status="failed", error=str(e))
-        finally:
-            sched_mgr.release_lock("startup_rebuild")
+                logger.error("[startup] Rebuild failed: %s\n%s", e, traceback.format_exc())
+                if task_id:
+                    sched_mgr.record_finish(task_id, status="failed", error=str(e))
 
     except Exception as e:
         logger.error("[startup] Completeness check failed: %s\n%s", e, traceback.format_exc())
@@ -248,7 +243,8 @@ def _cache_clear():
 
 DETAIL_CACHE_COLLECTION = "icu_indicator_detail_cache"
 # 缓存版本号：修改口径时 +1，旧条目自然失效
-CACHE_VERSION = 17  # ICU-11 统计队列修复
+CACHE_VERSION = 18  # ICU-05 分子明细严格口径（已确认并集）+ candidate_info
+                    # v17: ICU-11 统计队列修复
                     # v12: ICU-07 明细统一住院号=mrn + detail_id=在科记录_id(分子分母可逐行对账)
                     # v13: ICU-04/07/09/10 统一**人数口径**(按 mrn 去重，
                     #      与 INDICATORS_CONFIG「患者数」定义一致；明细一人一行)
@@ -363,10 +359,45 @@ def _invalidate_detail_cache(dept_codes, period, code):
 
 
 def _trigger_summary_rebuild(dept_codes, periods, indicators=None):
+    """人工排除后的单指标重建，须与全量重建同锁互斥。
+
+    锁被占用时后台重试（最长 1 小时）：直接跳过会让先启动的
+    全量重建在排除后落旧值覆盖；同步等待又会阻塞排除接口。
+    """
+    from scheduler import scheduler as sched_mgr, SUMMARY_REBUILD_LOCK
+
+    def _attempt() -> bool:
+        with sched_mgr.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+            if not acquired:
+                return False
+            summary_module.rebuild_summary(
+                dept_codes, periods, indicators=indicators)
+            _cache_clear()
+            return True
+
     try:
-        summary_module.rebuild_summary(dept_codes, periods, indicators=indicators)
+        if _attempt():
+            return
     except Exception as e:
         logger.error("Summary rebuild failed for %s/%s: %s\n%s", dept_codes, periods, e, traceback.format_exc())
+        return
+    logger.warning("Summary rebuild lock busy, retry in background for %s/%s",
+                   dept_codes, periods)
+
+    def _retry():
+        for _ in range(360):
+            time_module.sleep(10)
+            try:
+                if _attempt():
+                    return
+            except Exception as e:
+                logger.error("Summary rebuild retry failed for %s/%s: %s",
+                             dept_codes, periods, e)
+                return
+        logger.error("Summary rebuild retry timed out for %s/%s",
+                     dept_codes, periods)
+
+    threading.Thread(target=_retry, daemon=True).start()
 
 
 def _get_exclusion_map(dept_codes, period, code):
@@ -663,16 +694,6 @@ SOURCE_DESC = {
     "CAUTI": {"numerator": "新发生尿管相关感染(CAUTI)的例次数", "denominator": "导尿管留置累计使用总天数"},
 }
 
-# 基础Mock数据产生器
-def get_mock_base_values():
-    return {
-        "ICU-01": 82.3, "ICU-02": 0.9, "ICU-03": 2.8, "ICU-04": 58.2,
-        "ICU-05-1h": 88.0, "ICU-05-3h": 76.0, "ICU-05-6h": 65.0, "ICU-06": 93.5,
-        "ICU-07": 87.1, "ICU-08": 72.4, "ICU-09": 95.2, "ICU-10": 91.8,
-        "ICU-11": 0.92, "ICU-12": 3.2, "ICU-13": 4.1, "ICU-14": 6.8,
-        "ICU-15": 2.5, "ICU-16": 9.1, "ICU-17": 1.8, "ICU-18": 89.3, "ICU-19": 78.6,
-    }
-
 def eval_status(code, val) -> str:
     cfg = INDICATORS_CONFIG.get(code)
     if not cfg or val is None:
@@ -883,6 +904,44 @@ def get_icu01_bed_days(dept: str, start_date: str, end_date: str) -> int:
     return total_beds * days
 
 
+def _icu05_strict_from_bundle(bundle_data, dept_codes, period, hour):
+    """由 get_bundle_data_v2 结果算 ICU-05 严格分项（人工排除后）。
+
+    与 summary._compute_icu05 Step 5b 同口径：pending_review 单列
+    不进分母，状态缺失/引擎异常/完成状态未知抑制完成率。
+    """
+    from scoring.strict_denominator import compute_strict_denominator
+    from config.candidate_rules import CANDIDATE_RULE_VERSION
+    excluded_keys = summary_module._get_excluded_keys(
+        f"ICU-05-{hour}", dept_codes, period)
+    hour_key = f"h{hour[0]}_patients"
+    finish_union_keys = {
+        p.get("exclusion_key")
+        for p in (bundle_data.get(hour_key, [])
+                  + bundle_data.get(f"shadow_{hour_key}", []))
+        if p.get("exclusion_key")
+    }
+    pool = []
+    for pat in bundle_data.get("den_patients", []):
+        if pat.get("exclusion_key") in excluded_keys:
+            continue
+        v3 = pat.get("v3") or {}
+        candidate_info = v3.get("candidate_info") or pat.get("candidate_info") or {}
+        finish = (v3.get(f"bundle_{hour}") or {}).get("finish")
+        if finish is None and pat.get("exclusion_key") in finish_union_keys:
+            finish = True
+        pool.append({
+            "candidate_status": (
+                candidate_info.get("candidate_status")
+                or pat.get("candidate_status")),
+            "bundle_finish": finish,
+            "candidate_info": candidate_info,
+        })
+    return compute_strict_denominator(
+        pool, hour=hour,
+        rule_version=f"ICU-05 Bundle V3 / candidate {CANDIDATE_RULE_VERSION}")
+
+
 # ---- 辅助数据查询实现 ----
 def query_summary(period: str, icu_unit: str = "all"):
     """
@@ -999,21 +1058,29 @@ def query_summary(period: str, icu_unit: str = "all"):
     icu08_num = icu08_data["num_count"]
     icu08_den = icu08_data["den_count"]
 
-    # ----- ICU-05-1h/3h/6h：V3 双集合查询 + 完整分母逻辑 -----
+    # ----- ICU-05-1h/3h/6h：严格口径（pending 不进分母）-----
+    # bundle_data["total"] 是候选池基数（含 pending_review），
+    # 禁止作正式分母；与 summary._compute_icu05 同口径分项。
     bundle_data = get_bundle_data_v2(dept_codes, start_date, end_date)
-    bun_den = bundle_data["total"]
-    bun_1h = bundle_data["h1_num"]
-    bun_3h = bundle_data["h3_num"]
-    bun_6h = bundle_data["h6_num"]
+    icu05_strict = {}
+    for hour in ("1h", "3h", "6h"):
+        icu05_strict[hour] = _icu05_strict_from_bundle(
+            bundle_data, dept_codes, period, hour)
 
     summary_data = {
         "ICU-01": {"num": icu01_num, "den": icu01_den},
         "ICU-02": {"num": icu02_num, "den": icu02_den},
         "ICU-03": {"num": icu03_num, "den": icu02_den},
         "ICU-04": {"num": icu04_num, "den": icu04_den},
-        "ICU-05-1h": {"num": bun_1h, "den": bun_den},
-        "ICU-05-3h": {"num": bun_3h, "den": bun_den},
-        "ICU-05-6h": {"num": bun_6h, "den": bun_den},
+        "ICU-05-1h": {"num": icu05_strict["1h"]["formalCompleted"],
+                      "den": icu05_strict["1h"]["strictDenominator"],
+                      "strict": icu05_strict["1h"]},
+        "ICU-05-3h": {"num": icu05_strict["3h"]["formalCompleted"],
+                      "den": icu05_strict["3h"]["strictDenominator"],
+                      "strict": icu05_strict["3h"]},
+        "ICU-05-6h": {"num": icu05_strict["6h"]["formalCompleted"],
+                      "den": icu05_strict["6h"]["strictDenominator"],
+                      "strict": icu05_strict["6h"]},
         "ICU-06": {"num": icu06_num, "den": icu06_den},
         "ICU-07": {"num": icu07_num, "den": icu07_den},
         "ICU-08": {"num": icu08_num, "den": icu08_den},
@@ -1055,13 +1122,26 @@ def query_summary(period: str, icu_unit: str = "all"):
                 else:
                     display_val = round(info["num"] / info["den"] * multiplier, 1)
                 val_for_status = display_val
-        rows.append({
+        if info.get("strict") is not None:
+            # 分项不全/零分母时 formalRate 为 None，不得用 num/den 重算
+            display_val = info["strict"]["formalRate"]
+            val_for_status = display_val
+        row = {
             "indicator": code,
             "numerator": info["num"],
             "denominator": info["den"],
             "value": display_val,
             "status": "unknown" if val_for_status is None else eval_status(code, val_for_status)
-        })
+        }
+        if info.get("strict") is not None:
+            for k in ("strictDenominator", "formalCompleted",
+                      "formalIncomplete", "pendingReview", "notEvaluable",
+                      "dataMissing", "rawDenominator",
+                      "denominatorComplete", "ruleVersion", "formalRate",
+                      "rateStatus", "unknownCompletion",
+                      "notCandidateCount", "evaluatedCount"):
+                row[k] = info["strict"][k]
+        rows.append(row)
     return rows
 
 _TREND_LIVE_CACHE = {}    # ck → (ts, vals)  ICU-05 实时趋势缓存
@@ -1084,8 +1164,9 @@ def query_trend(code: str, year: int, icu_unit: str = "all"):
     }
     vals = {m: by_period.get(f"{year}-{m:02d}") for m in range(1, 13)}
 
-    if code in ("ICU-05-1h", "ICU-05-3h", "ICU-05-6h") and not any(
-            v is not None for v in vals.values()):
+    if code in ("ICU-05-1h", "ICU-05-3h", "ICU-05-6h") and not rows:
+        # 以预聚合行是否存在判定：行存在但完成率被出口防御抑制
+        # （分项不全）时不得实时重算绕过抑制。
         # 兜底：该年预聚合完全缺失（从未重建的新科室）时才实时并行计算。
         # 常态（预聚合已重建，与实时同源同值）直接毫秒返回，
         # 避免全院口径 12 个月实时计算曾达 7 分钟的打开延迟。
@@ -1504,7 +1585,25 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
         excl_map = _get_exclusion_map(dept_codes, period, code)
         if part == "numerator":
             items = []
-            for p in data.get(key, []):
+            # 分子明细须与严格 formalCompleted 对齐：旧确认分子 +
+            # 影子候选分子并集去重，且只含已确认纳入
+            # (high_probability/probable)；pending 即使 Bundle 完成
+            # 也不进正式分子。原仅取旧确认分子，漏影子已确认者。
+            _seen_num = set()
+            _num_pool = []
+            for p in list(data.get(key, [])) + list(data.get(f"shadow_{key}", [])):
+                _k = p.get("exclusion_key") or p.get("detail_id") or id(p)
+                if _k in _seen_num:
+                    continue
+                _seen_num.add(_k)
+                _v3 = p.get("v3") or {}
+                _status = (p.get("candidate_status")
+                           or (_v3.get("candidate_info") or {}).get("candidate_status")
+                           or _v3.get("candidate_status"))
+                if _status not in ("high_probability", "probable"):
+                    continue
+                _num_pool.append(p)
+            for p in _num_pool:
                 mrn = p.get("mrn", "")
                 v3 = p.get("v3") or {}
                 # 获取 admission_type
@@ -1523,7 +1622,8 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                     "sc_pid": p.get("sc_pid", ""),
                     "v3": _build_v3_dict(v3, hour),
                     # 候选引擎字段
-                    "candidate_status": p.get("candidate_status") or v3.get("candidate_status", "not_candidate"),
+                    "candidate_status": p.get("candidate_status") or (v3.get("candidate_info") or {}).get("candidate_status") or v3.get("candidate_status"),
+                    "candidate_info": {"error_code": ((v3.get("candidate_info") or p.get("candidate_info") or {}).get("error_code"))},
                     "candidate_pathways": p.get("candidate_pathways") or v3.get("candidate_pathways", []),
                     "clinical_confirmation_status": p.get("clinical_confirmation_status") or v3.get("clinical_confirmation_status", "insufficient"),
                     "is_septic_shock_candidate": p.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False),
@@ -1539,9 +1639,11 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                 mrn = d.get("mrn", "")
                 v3 = d.get("v3") or {}
                 # 候选池: 显示所有候选患者(含pending_review)
-                # 新口径: candidate_status != "not_candidate"
+                # 候选池含 pending_review（单独统计，不进正式分母）
                 # 兼容旧逻辑: 如果没有candidate引擎结果，用is_septic_shock
-                candidate_status = d.get("candidate_status") or v3.get("candidate_status")
+                candidate_status = (d.get("candidate_status")
+                                    or (v3.get("candidate_info") or {}).get("candidate_status")
+                                    or v3.get("candidate_status"))
                 is_candidate = d.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False)
                 if not is_candidate and candidate_status == "not_candidate" and not v3.get("is_septic_shock"):
                     continue
@@ -1570,7 +1672,8 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                     "sc_pid": d.get("sc_pid", ""),
                     "v3": _build_v3_dict(v3, hour),
                     # 候选引擎字段 (顶层，供前端直接读取)
-                    "candidate_status": d.get("candidate_status") or v3.get("candidate_status", "not_candidate"),
+                    "candidate_status": d.get("candidate_status") or (v3.get("candidate_info") or {}).get("candidate_status") or v3.get("candidate_status"),
+                    "candidate_info": {"error_code": ((v3.get("candidate_info") or d.get("candidate_info") or {}).get("error_code"))},
                     "candidate_pathways": d.get("candidate_pathways") or v3.get("candidate_pathways", []),
                     "clinical_confirmation_status": d.get("clinical_confirmation_status") or v3.get("clinical_confirmation_status", "insufficient"),
                     "is_septic_shock_candidate": d.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False),
@@ -2303,8 +2406,10 @@ def ai_analyze(payload: dict):
             if isinstance(item, dict) and "code" in item and "value" in item:
                 values_dict[item["code"]] = item["value"]
     else:
-        values_dict = payload.get("values", get_mock_base_values())
-        
+        values_dict = payload.get("values") or {}
+    # 无真实指标值时明示资料不足，禁止用 mock 值冒充分析
+    if not any(v is not None for v in values_dict.values()):
+        raise HTTPException(status_code=400, detail="缺少指标值，无法分析")
     return analyze(period, values_dict)
 
 
@@ -2339,15 +2444,10 @@ def _aggregate_dashboard_rows(dept_codes: list, periods: list, icu_unit: str) ->
     if current_period in periods and not rows_by_period.get(current_period):
         try:
             live_rows = query_summary(current_period, icu_unit)
+            # query_summary 行键为 indicator（非 code）；透传全部字段，
+            # 含 ICU-05 严格分项，聚合出口据此抑制/重算。
             rows_by_period[current_period] = [
-                {
-                    "period": current_period,
-                    "indicator": r.get("code"),
-                    "numerator": r.get("numerator"),
-                    "denominator": r.get("denominator"),
-                    "value": r.get("value"),
-                }
-                for r in live_rows
+                {**r, "period": current_period} for r in live_rows
             ]
         except Exception:
             rows_by_period[current_period] = []
@@ -2371,7 +2471,25 @@ def _aggregate_dashboard_rows(dept_codes: list, periods: list, icu_unit: str) ->
             den = row.get("denominator")
             agg[code]["numerator"] += num or 0
             agg[code]["denominator"] += den or 0
-            agg[code]["monthly"][period] = defend_summary_row(row).get("value")
+            defended = defend_summary_row(row)
+            agg[code]["monthly"][period] = defended.get("value")
+            if code.startswith("ICU-05"):
+                # 严格分项跨月累加；任一月分项不全/无 ruleVersion
+                # （defend 已置 denominatorComplete=False）则整体不全。
+                agg[code].setdefault("denominatorComplete", True)
+                agg[code]["denominatorComplete"] = bool(
+                    agg[code]["denominatorComplete"]
+                    and defended.get("denominatorComplete") is True
+                    and defended.get("strictDenominator") is not None)
+                for df in ("strictDenominator", "formalCompleted",
+                           "formalIncomplete", "pendingReview",
+                           "notEvaluable", "dataMissing", "rawDenominator",
+                           "unknownCompletion", "notCandidateCount",
+                           "evaluatedCount"):
+                    if defended.get(df) is not None:
+                        agg[code][df] = agg[code].get(df, 0) + defended[df]
+                if defended.get("ruleVersion"):
+                    agg[code]["ruleVersion"] = defended["ruleVersion"]
 
     for code in ("ICU-02", "ICU-03"):
         last_rows = rows_by_period.get(periods[-1], []) if periods else []
@@ -2396,7 +2514,30 @@ def _aggregate_dashboard_rows(dept_codes: list, periods: list, icu_unit: str) ->
             })
             continue
         num, den = item.get("numerator"), item.get("denominator")
-        value = None if num is None or den in (None, 0) else _calc_value(code, num, den)
+        if code.startswith("ICU-05"):
+            # 正式完成率只认严格分项：历史行 numerator/denominator
+            # 可能含 pending，禁止直接重算 headline 值。缺月亦不全。
+            months_seen = len(item.get("monthly") or {})
+            if months_seen < len(periods):
+                item["denominatorComplete"] = False
+            if item.get("strictDenominator") is not None:
+                item["numerator"] = item.get("formalCompleted")
+                item["denominator"] = item.get("strictDenominator")
+            if item.get("denominatorComplete") is True and item.get("strictDenominator"):
+                value = round(item["formalCompleted"]
+                              / item["strictDenominator"] * 100, 1)
+                item["formalRate"] = value
+                item["rateStatus"] = "ok"
+            elif item.get("denominatorComplete") is True:
+                value = None
+                item["formalRate"] = None
+                item["rateStatus"] = "not_evaluable_zero_denominator"
+            else:
+                value = None
+                item["formalRate"] = None
+                item["rateStatus"] = "incomplete_breakdown"
+        else:
+            value = None if num is None or den in (None, 0) else _calc_value(code, num, den)
         item["value"] = value
         item["status"] = "unknown" if value is None else eval_status(code, value)
         item["monthly"] = [item["monthly"].get(p) for p in periods]
@@ -2637,17 +2778,15 @@ def dashboard_command_center(period: str, end_period: str = "", icu_unit: str = 
                 all_to_rebuild.append(actual_current_period)
             def _bg_rebuild():
                 try:
-                    from scheduler import scheduler as _sched
-                    if not _sched.acquire_lock("auto_fix_missing"):
-                        logger.warning("[command_center] Cannot acquire lock, skip rebuild")
-                        return
-                    try:
+                    from scheduler import scheduler as _sched, SUMMARY_REBUILD_LOCK
+                    with _sched.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+                        if not acquired:
+                            logger.warning("[command_center] Cannot acquire lock, skip rebuild")
+                            return
                         _task_id = _sched.record_start("auto_fix_missing", all_to_rebuild,
                                                         extra_info={"trigger": "command_center"})
                         stats = summary_module.rebuild_summary(dept_codes, all_to_rebuild)
                         _sched.record_finish(_task_id, status="completed", stats=stats)
-                    finally:
-                        _sched.release_lock("auto_fix_missing")
                 except Exception as e:
                     logger.error("Auto-fix missing periods failed: %s", e)
             _threading.Thread(target=_bg_rebuild, daemon=True).start()
@@ -2841,6 +2980,9 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                                 agg[code]["diag_fields"]["ruleVersion"] = icu05_data["ruleVersion"]
                     except Exception as e:
                         logger.warning("ICU-05-%s realtime failed for %s: %s", hour, mon, e)
+                        # 缺月补算失败：跨月分项不全，禁止用其余月份
+                        # 的完整分项冒充整段完成率。
+                        agg[code]["diag_fields"]["denominatorComplete"] = False
 
         if month_labels:
             from calendar import monthrange
@@ -2890,6 +3032,11 @@ def indicator_list(period: str, icu_unit: str = "all", end_period: str = "", noc
                     val = None
                     diag["formalRate"] = None
                     diag["rateStatus"] = "incomplete_breakdown"
+                if diag.get("strictDenominator") is not None:
+                    # 公式条分子/分母与严格分项对齐，不用历史行
+                    # 可能含 pending 的 numerator/denominator 累加值。
+                    v["num"] = diag.get("formalCompleted")
+                    v["den"] = diag.get("strictDenominator")
             else:
                 val = round(v["num"] / v["den"] * 100, 1) if v["den"] > 0 else None
             row = {
@@ -3046,7 +3193,27 @@ def indicator_trend_yearly(code: str, start_year: int, end_year: int, icu_unit: 
         dens = [r.get("denominator") for r in months_rows if r.get("denominator") is not None]
         vals = [r.get("value") for r in months_rows if r.get("value") is not None]
 
-        if vtype in ("percent", "permille") and nums and dens:
+        if code.startswith("ICU-05"):
+            # 年度完成率只认严格分项：任一月分项不全则整年抑制，
+            # 禁止用历史 numerator/denominator（含 pending）重算。
+            complete = all(
+                r.get("denominatorComplete") is True
+                and r.get("strictDenominator") is not None
+                for r in months_rows)
+            strict_den = sum(r.get("strictDenominator") or 0
+                             for r in months_rows)
+            formal_num = sum(r.get("formalCompleted") or 0
+                             for r in months_rows)
+            years_out.append(str(y))
+            if complete and strict_den:
+                values_out.append(round(formal_num / strict_den * 100, 4))
+                num_out.append(formal_num)
+                den_out.append(strict_den)
+            else:
+                values_out.append(None)
+                num_out.append(formal_num if complete else None)
+                den_out.append(strict_den if complete else None)
+        elif vtype in ("percent", "permille") and nums and dens:
             den_sum = sum(float(d) for d in dens)
             num_sum = sum(float(n) for n in nums)
             mult = 100 if vtype == "percent" else 1000
@@ -3926,19 +4093,20 @@ def admin_rebuild(dept: str = "all", start_period: str = "", end_period: str = "
             m += 1
             if m > 12: m, y = 1, y + 1
     else:
-        # 默认最近 13 个月
-        now = datetime.now()
-        for i in range(13):
-            d = now - timedelta(days=30 * i)
-            periods.append(f"{d.year}-{d.month:02d}")
-        periods = list(set(periods))
-        periods.sort()
+        # 默认最近 13 个自然月（30 天近似会漏月/重月）
+        periods = summary_module._natural_months_back(13)
 
     ind_list = [i.strip() for i in indicators.split(",") if i.strip()] if indicators else None
     if ind_list:
         ind_list = [i for i in ind_list if i in summary_module.INDICATOR_COMPUTERS]
 
-    stats = summary_module.rebuild_summary(dept_codes, periods, ind_list)
+    from scheduler import scheduler as sched_mgr, SUMMARY_REBUILD_LOCK
+    with sched_mgr.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+        if not acquired:
+            raise HTTPException(
+                status_code=409,
+                detail="已有预聚合重建正在执行，请稍后重试")
+        stats = summary_module.rebuild_summary(dept_codes, periods, ind_list)
     stats["dept_codes"] = dept_codes
     stats["periods"] = periods
     # #fix: 同步失效明细缓存 —— 本端点此前只重建预聚合、不碰明细缓存，
@@ -4021,15 +4189,22 @@ def admin_trigger_rebuild(
 
     def _run():
         try:
-            stats = summary_module.rebuild_summary(dept_codes, period_list)
-            sched_mgr.record_finish(task_id, status="completed", stats=stats)
-            # 补算明细缓存
-            historical = [p for p in period_list if _is_historical_period(p)]
-            if historical:
-                try:
-                    rebuild_detail_cache(dept_codes, historical)
-                except Exception as e:
-                    logger.warning("Detail cache rebuild failed during manual rebuild: %s", e)
+            from scheduler import SUMMARY_REBUILD_LOCK
+            with sched_mgr.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+                if not acquired:
+                    sched_mgr.record_finish(
+                        task_id, status="failed",
+                        error="已有预聚合重建正在执行，请稍后重试")
+                    return
+                stats = summary_module.rebuild_summary(dept_codes, period_list)
+                sched_mgr.record_finish(task_id, status="completed", stats=stats)
+                # 补算明细缓存
+                historical = [p for p in period_list if _is_historical_period(p)]
+                if historical:
+                    try:
+                        rebuild_detail_cache(dept_codes, historical)
+                    except Exception as e:
+                        logger.warning("Detail cache rebuild failed during manual rebuild: %s", e)
         except Exception as e:
             logger.error("Manual rebuild failed: %s\n%s", e, traceback.format_exc())
             sched_mgr.record_finish(task_id, status="failed", error=str(e))
@@ -4170,19 +4345,23 @@ def trigger_refresh(dept_code: str = "all", year: int = None, month: int = None,
                             )
                         _refresh_tasks[task_id].update(payload)
 
-            stats = summary_module.rebuild_summary(
-                dept_codes,
-                periods,
-                indicator_list,
-                progress_callback=_progress,
-            )
-            detail_stats = rebuild_detail_cache(
-                dept_codes,
-                periods,
-                indicator_list,
-                icu_unit=dept_code,
-                progress_callback=_detail_progress,
-            )
+            from scheduler import scheduler as _sched, SUMMARY_REBUILD_LOCK
+            with _sched.held_lock(SUMMARY_REBUILD_LOCK) as acquired:
+                if not acquired:
+                    raise RuntimeError("已有预聚合重建正在执行，请稍后重试")
+                stats = summary_module.rebuild_summary(
+                    dept_codes,
+                    periods,
+                    indicator_list,
+                    progress_callback=_progress,
+                )
+                detail_stats = rebuild_detail_cache(
+                    dept_codes,
+                    periods,
+                    indicator_list,
+                    icu_unit=dept_code,
+                    progress_callback=_detail_progress,
+                )
             with _refresh_lock:
                 _refresh_tasks[task_id].update({
                     "status": "completed",

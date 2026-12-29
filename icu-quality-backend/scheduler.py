@@ -15,8 +15,9 @@
   索引建不出来（如已有重复锁文档）时失败关闭，绝不无索引抢锁。
 """
 import logging
-import traceback
+import threading
 import uuid
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from typing import Optional
 
@@ -24,6 +25,10 @@ logger = logging.getLogger("scheduler")
 
 SCHEDULER_COLLECTION = "icu_scheduler_status"
 LOCK_COLLECTION = "icu_scheduler_lock"
+
+# 预聚合重建统一锁名：daily/startup/auto_fix/手动/刷新/排除重建
+# 写同一汇总表，必须同一把锁；曾用不同锁名或无锁，可并发互覆。
+SUMMARY_REBUILD_LOCK = "summary_rebuild"
 
 # 僵尸任务检测超时（秒）
 ZOMBIE_TIMEOUT_SEC = 1800  # 30分钟无心跳视为僵尸
@@ -98,7 +103,8 @@ class SchedulerManager:
     def owner_token(self):
         return self._owner_token
 
-    def acquire_lock(self, task_name: str, timeout_sec: int = 3600) -> bool:
+    def acquire_lock(self, task_name: str, timeout_sec: int = 3600,
+                     owner_token: str = None) -> bool:
         """
         获取运行锁（防止多实例重复执行）。
 
@@ -140,13 +146,13 @@ class SchedulerManager:
                         "task_name": task_name,
                         "locked_at": now,
                         "heartbeat_at": now,
-                        "owner_token": self._owner_token,
+                        "owner_token": owner_token or self._owner_token,
                     }
                 },
                 upsert=True,
             )
             if result.upserted_id or result.modified_count > 0:
-                logger.info("[scheduler] Lock acquired for %s (owner=%s)", task_name, self._owner_token[:8])
+                logger.info("[scheduler] Lock acquired for %s (owner=%s)", task_name, (owner_token or self._owner_token)[:8])
                 return True
             else:
                 logger.info("[scheduler] Lock already held for %s", task_name)
@@ -156,7 +162,7 @@ class SchedulerManager:
             logger.error("[scheduler] Failed to acquire lock: %s", e)
             return False  # 失败关闭
 
-    def release_lock(self, task_name: str):
+    def release_lock(self, task_name: str, owner_token: str = None):
         """
         释放运行锁。只有锁的持有者（匹配 owner_token）才能释放。
         """
@@ -165,7 +171,7 @@ class SchedulerManager:
         try:
             result = self.db[LOCK_COLLECTION].delete_one({
                 "task_name": task_name,
-                "owner_token": self._owner_token,
+                "owner_token": owner_token or self._owner_token,
             })
             if result.deleted_count > 0:
                 logger.info("[scheduler] Lock released for %s", task_name)
@@ -174,9 +180,12 @@ class SchedulerManager:
         except Exception as e:
             logger.error("[scheduler] Failed to release lock: %s", e)
 
-    def renew_lock(self, task_name: str) -> bool:
+    def renew_lock(self, task_name: str, owner_token: str = None) -> bool:
         """
-        续期锁（更新 heartbeat_at）。只有锁的持有者才能续期。
+        续期锁。只有锁的持有者才能续期。
+
+        必须同时刷新 locked_at：抢锁超时判定只看 locked_at，
+        只刷 heartbeat 的长任务超 timeout 后会被他人抢走。
         """
         if self.db is None:
             return False
@@ -185,14 +194,57 @@ class SchedulerManager:
             result = self.db[LOCK_COLLECTION].update_one(
                 {
                     "task_name": task_name,
-                    "owner_token": self._owner_token,
+                    "owner_token": owner_token or self._owner_token,
                 },
-                {"$set": {"heartbeat_at": now}},
+                {"$set": {"heartbeat_at": now, "locked_at": now}},
             )
-            return result.modified_count > 0
+            matched = getattr(result, "matched_count", None)
+            if not isinstance(matched, int):
+                matched = result.modified_count
+            return matched > 0
         except Exception as e:
             logger.error("[scheduler] Failed to renew lock: %s", e)
             return False
+
+    def acquire_lock_token(self, task_name: str,
+                           timeout_sec: int = 3600) -> Optional[str]:
+        """每次获取生成独立 owner_token 并返回，失败返回 None。
+
+        同一 SchedulerManager 单例被多线程共用时，实例级 token
+        无法区分持有者（误释放/误续期）；并发路径须用本方法。
+        """
+        token = uuid.uuid4().hex
+        return token if self.acquire_lock(
+            task_name, timeout_sec=timeout_sec, owner_token=token) else None
+
+    @contextmanager
+    def held_lock(self, task_name: str, timeout_sec: int = 3600,
+                  renew_interval_sec: int = 60):
+        """持锁上下文：独立 token + 后台续期线程，退出释放。
+
+        yield True=已持锁可执行；False=锁被占用/失败关闭，
+        调用方不得执行受保护工作。
+        """
+        token = self.acquire_lock_token(task_name, timeout_sec=timeout_sec)
+        if not token:
+            yield False
+            return
+        stop = threading.Event()
+
+        def _renew():
+            while not stop.wait(renew_interval_sec):
+                if not self.renew_lock(task_name, owner_token=token):
+                    logger.warning(
+                        "[scheduler] Lock renewal failed for %s", task_name)
+                    return
+
+        thread = threading.Thread(target=_renew, daemon=True)
+        thread.start()
+        try:
+            yield True
+        finally:
+            stop.set()
+            self.release_lock(task_name, owner_token=token)
 
     def record_start(self, task_name: str, periods: list, indicators: list = None,
                      extra_info: dict = None) -> str:

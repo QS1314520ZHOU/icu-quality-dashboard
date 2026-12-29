@@ -1,4 +1,6 @@
 """Integration coverage for the exclusion update against a real isolated mongod."""
+import os
+import shutil
 import socket
 import subprocess
 import time
@@ -15,8 +17,13 @@ def mongo(tmp_path_factory):
     port = port_socket.getsockname()[1]
     port_socket.close()
     dbpath = tmp_path_factory.mktemp("mongo")
+    mongod = (os.environ.get("MONGOD_PATH") or shutil.which("mongod")
+              or (r"C:\Program Files\MongoDB\Server\6.0\bin\mongod.exe"
+                  if os.path.exists(r"C:\Program Files\MongoDB\Server\6.0\bin\mongod.exe") else None))
+    if not mongod:
+        pytest.skip("mongod not available (set MONGOD_PATH)")
     proc = subprocess.Popen([
-        r"C:\Program Files\MongoDB\Server\6.0\bin\mongod.exe",
+        mongod,
         "--dbpath", str(dbpath), "--port", str(port), "--bind_ip", "127.0.0.1", "--quiet",
     ])
     client = MongoClient(f"mongodb://127.0.0.1:{port}", serverSelectionTimeoutMS=200)

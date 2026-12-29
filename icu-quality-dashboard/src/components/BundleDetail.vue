@@ -92,7 +92,7 @@
         <span>🦠 感染部位确认</span>
         <span class="guide-toggle">{{ showInfectionSite ? '▼' : '▶' }}</span>
       </div>
-      <InfectionSiteSelector v-if="showInfectionSite" :pid="patient.sc_pid || patient.patient_id || ''" />
+      <InfectionSiteSelector v-if="showInfectionSite" :pid="patient.sc_pid || patient.patient_id || ''" :exclusion-key="patient.exclusion_key || ''" :period="period" :patient-name="patient.name || patient.patient_name || ''" @cancel="showInfectionSite = false" />
     </div>
 
     <!-- SOFA 评分卡片 -->
@@ -398,6 +398,7 @@ const props = defineProps({
   patient: { type: Object, default: () => ({}) },
   part: { type: String, default: 'denominator' }, // 'denominator' | 'numerator'
   hour: { type: String, default: '' }, // '1h' | '3h' | '6h'
+  period: { type: String, default: '' },
 })
 
 const showInfectionSite = ref(false)

@@ -1,7 +1,7 @@
 # ICU-05 脓毒症休克 Bundle 完成率 — 指标计算说明
 
 > 版本: v3 (active 模式)
-> 更新日期: 2026-09-15
+> 更新日期: 2026-12-29（严格分母口径同步）
 > 对应代码: `scoring/bundle_engine.py`, `db.py:judge_bundle_v3_for_patient()`, `config/indicator_windows.py`
 
 ---
@@ -13,8 +13,8 @@
 | 指标编号 | ICU-05 |
 | 指标名称 | 脓毒症休克 1h/3h/6h Bundle 完成率 |
 | 定义 | 符合脓毒症休克定义的 ICU 患者中，在规定时间内完成 Bundle 三步的比例 |
-| **分母** | 满足脓毒症休克条件的 ICU 患者人次 (S1-S4 任一 + I1-I3 任一 + K1∧K2) |
-| **分子** | 分母中 Bundle 1h/3h/6h 各自完成的患者人次 |
+| **分母** | 正式分母为严格口径：已确认纳入（`high_probability`/`probable`）且 Bundle 完成状态可判定者；`pending_review` 不进正式分母、单独统计、不混入完成率。唯一口径见 `ICU05_STRICT_DENOMINATOR.md` |
+| **分子** | 正式分母中 Bundle 1h/3h/6h 各自完成（finish=True）的患者人次（`formalCompleted`） |
 | 计算公式 | 分子 / 分母 × 100% |
 | 数据源 | SmartCare MongoDB (`bedside`, `bGATemp`, `drugExe`, `score`, `diseaseDiagnosis`) + DataCenter (`VI_ICU_ZYYZ`, `VI_ICU_EXAM_ITEM`) |
 | 评估周期 | 月度 |
@@ -88,8 +88,7 @@ T0 的确定方式：
 | **K1** | 血乳酸 ≥ 2 mmol/L | bGATemp | `bedsides.code=param_bg_Lac`, 取 T0-2h ~ T0+1h 内最近值 |
 | **K2** | 需要升压治疗 | drugExe | T0-24h ~ T0+6h 内有升压药执行 (同 S4) |
 
-**门控逻辑**: K1 AND K2 → `is_septic_shock = True`  
-**配置**: 可通过 `SHOCK_RULE=or` 改为 K1 OR K2 (不推荐, 会导致循环论证)
+**门控逻辑（现行）**: `SHOCK_RULE="s3"`（`config/bundle_rules.py`）——K2（升压药）或 [K1（乳酸≥2）且 map_min<70] → 确认休克（Sepsis-3 口径）。`or`/`and` 为旧 K1/K2 二值组合，兼容保留、非现行默认。
 
 ### 3.4 分母汇总
 
@@ -361,7 +360,7 @@ if result_6h.get("finish") is True and not has_lactate_recheck:
 
 | 开关 | 默认值 | 影响 | 说明 |
 |------|--------|------|------|
-| `SHOCK_RULE` | `"and"` | ICU-05 分母 | K1∧K2 (and) 或 K1∨K2 (or) |
+| `SHOCK_RULE` | `"s3"` | ICU-05 休克确认 | s3=K2 或 (K1 且 map_min<70)；or/and 为旧口径兼容（`config/bundle_rules.py`） |
 | `SITE_REQUIRED` | `False` | ICU-05 分母 | 感染部位是否必填 |
 | `INFECTION_GATE` | — | ICU-05 分母 | `off` 跳过感染证据门控 |
 | `A1_RULE` | `"value_present"` | ICU-05 分子 | 乳酸测定达标规则 |
@@ -370,7 +369,7 @@ if result_6h.get("finish") is True and not has_lactate_recheck:
 | `VASO_DOSE_UNKNOWN_POLICY` | `"min_band_2"` | SOFA 循环分项 | 未知剂量策略 |
 | `SOFA_VARIANTS` | `"both"` | SOFA 输出 | 同时算 SOFA 和 SOFA-2 |
 | `SOFA_MISSING_POLICY` | `"strict_partial"` | SOFA 总分 | 缺失分项策略 |
-| `REQUIRED_INDICATORS` | 20个指标 | 月度完整性检查 | 按指标维度检查缺失 |
+| `REQUIRED_INDICATORS` | 23 个落库 code | 月度完整性检查 | 与 `INDICATOR_COMPUTERS` 键集一致（ICU-00、ICU-01~04、ICU-05-1h/3h/6h、ICU-06~19、CAUTI），集合包含判定 |
 
 ---
 
@@ -451,16 +450,17 @@ def find_missing_periods(dept_codes, periods):
             missing.append(period)
         else:
             # 有新格式记录，检查是否所有必需指标都有
-            if len(indicators) < len(REQUIRED_INDICATORS):
+            if REQUIRED_INDICATORS - indicators:
                 missing.append(period)
 ```
 
 **必需指标列表** (`REQUIRED_INDICATORS`):
 ```
-ICU-01, ICU-02, ICU-03, ICU-04, ICU-05,
+ICU-00, ICU-01, ICU-02, ICU-03, ICU-04,
+ICU-05-1h, ICU-05-3h, ICU-05-6h,
 ICU-06, ICU-07, ICU-08, ICU-09, ICU-10,
 ICU-11, ICU-12, ICU-13, ICU-14, ICU-15,
-ICU-16, ICU-17, ICU-18, ICU-19, CAUTI
+ICU-16, ICU-17, ICU-18, ICU-19, CAUTI（共 23）
 ```
 
 ---
@@ -478,7 +478,7 @@ _compute_icu05(month)
                   → 门控判定 (S1-S4, I1-I3, K1-K2)
                   → Bundle 时间窗判定 (1h, 3h, 6h)
                   → 返回 {bundle_1h, bundle_3h, bundle_6h, gate}
-  → 聚合: numerator / denominator
+  → 聚合: 严格分项 formalCompleted / strictDenominator（pending 单列，见 ICU05_STRICT_DENOMINATOR.md）
   → 写入 icu_monthly_summary
 ```
 

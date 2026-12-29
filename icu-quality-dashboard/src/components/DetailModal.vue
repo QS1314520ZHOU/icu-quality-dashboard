@@ -181,7 +181,7 @@
             <!-- ICU-05 Bundle详情展开行 -->
             <tr v-if="isIcu05 && isExpanded(p.patient_id)" class="bundle-detail-row">
               <td :colspan="columns.length + 1 + (canExclude ? 1 : 0)">
-                <BundleDetail :data="p.v3 || {}" :patient="p" :part="curPart" :hour="windowHour" />
+                <BundleDetail :data="p.v3 || {}" :patient="p" :part="curPart" :hour="windowHour" :period="p.stat_month || period" />
               </td>
             </tr>
           </template>

@@ -123,6 +123,26 @@ def defend_summary_row(row: dict) -> dict:
         elif defended.get("strictDenominator") == 0:
             suppress = True
             rate_status = "not_evaluable_zero_denominator"
+        elif (
+            defended.get("numerator") != defended.get("formalCompleted")
+            or defended.get("denominator") != defended.get("strictDenominator")
+            or defended.get("formalRate") is None
+            or (
+                isinstance(value, (int, float))
+                and isinstance(defended.get("formalRate"), (int, float))
+                and abs(value - defended["formalRate"]) > 0.11
+            )
+        ):
+            # shadow/历史行可能 strict 分项齐全但 headline
+            # numerator/denominator/value 仍是含 pending 的旧口径；
+            # 两套数字不一致时抑制完成率，禁止混用。
+            suppress = True
+            defended["denominatorComplete"] = False
+            rate_status = "incomplete_breakdown"
+            issues.append(
+                "numerator/denominator/value 与严格分项不一致"
+                "（疑旧口径含 pending_review），抑制完成率"
+            )
         if suppress:
             defended["formalRate"] = None
         if rate_status:

@@ -27,10 +27,12 @@ class TestMongoIndexes:
         for db_name in BED_DB_NAMES:
             try:
                 client = get_client(db_name)
-                db = client[db_name]
-                db.command("ping")
+                candidate = client[db_name]
+                candidate.command("ping")
+                db = candidate
                 break
             except Exception:
+                db = None
                 continue
 
         if db is None:
@@ -73,10 +75,12 @@ class TestBatchQuery:
         for db_name in BED_DB_NAMES:
             try:
                 client = get_client(db_name)
-                db = client[db_name]
-                db.command("ping")
+                candidate = client[db_name]
+                candidate.command("ping")
+                db = candidate
                 break
             except Exception:
+                db = None
                 continue
 
         if db is None:
@@ -104,10 +108,12 @@ class TestBatchQuery:
         for db_name in BED_DB_NAMES:
             try:
                 client = get_client(db_name)
-                db = client[db_name]
-                db.command("ping")
+                candidate = client[db_name]
+                candidate.command("ping")
+                db = candidate
                 break
             except Exception:
+                db = None
                 continue
 
         if db is None:
@@ -143,10 +149,12 @@ class TestQueryStatus:
         for db_name in BED_DB_NAMES:
             try:
                 client = get_client(db_name)
-                db = client[db_name]
-                db.command("ping")
+                candidate = client[db_name]
+                candidate.command("ping")
+                db = candidate
                 break
             except Exception:
+                db = None
                 continue
 
         if db is None:

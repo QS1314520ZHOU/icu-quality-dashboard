@@ -451,17 +451,18 @@ def compute_candidate_statistics(candidates: List[dict]) -> dict:
     probable = sum(1 for c in candidates if c.get("candidate_status") == "probable")
     pending = sum(1 for c in candidates if c.get("candidate_status") == "pending_review")
     not_candidate = sum(1 for c in candidates if c.get("candidate_status") == "not_candidate")
+    # 状态缺失/未知单列，不得默认 not_candidate 也不得让统计崩溃；
+    # 严格分项据此计 dataMissing/notEvaluable 并抑制完成率。
+    unknown_status = evaluated - high_prob - probable - pending - not_candidate
     excluded = sum(1 for c in candidates
                    if c.get("excluded") is True
-                   and c.get("candidate_status") != "not_candidate")
+                   and c.get("candidate_status") in (
+                       "high_probability", "probable", "pending_review"))
 
     raw_candidates = high_prob + probable + pending
     final_candidates = raw_candidates - excluded
 
-    # 不变量断言
-    assert evaluated == raw_candidates + not_candidate, (
-        f"evaluated({evaluated}) != raw_candidates({raw_candidates}) + not_candidate({not_candidate})"
-    )
+    assert evaluated == raw_candidates + not_candidate + unknown_status
     assert final_candidates >= 0, (
         f"final_candidates({final_candidates}) < 0"
     )
@@ -479,6 +480,7 @@ def compute_candidate_statistics(candidates: List[dict]) -> dict:
         "probable_count": probable,
         "pending_review_count": pending,
         "not_candidate_count": not_candidate,
+        "unknown_status_count": unknown_status,
         "excluded_candidate_count": excluded,
         "final_candidate_count": final_candidates,
         "source_breakdown": sources,

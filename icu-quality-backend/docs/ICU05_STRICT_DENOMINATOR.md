@@ -42,4 +42,15 @@ snake_case 同名字段双写兼容既有 Python 调用方。
   ICU-05 行带严格分项；跨月计数累加、完成率以严格分母重算。
 - `GET /api/indicators/{code}/detail?part=denominator`：
   明细池（人工排除后）同口径分项，pending 明细仍展示供人工审核。
-- 趋势接口读预聚合 `value`，即严格完成率或 `null`。
+- 趋势接口读预聚合 `value`，即严格完成率或 `null`；预聚合行存在但
+  分项不全被抑制时不实时重算绕过。年度趋势任一月分项不全则整年抑制。
+- 指挥大屏聚合（command-center）：严格分项跨月累加，任一月分项不全/
+  缺月则整体 `denominatorComplete=false`，headline 只用严格分项重算。
+- 明细分子（`part=numerator`）：只含已确认纳入且完成的病例，pending
+  即使 Bundle 完成也不进正式分子，与 `formalCompleted` 对齐。
+- 上报导出（report_export 15/16/17/18 项）：只认严格分项齐全的行，
+  分项不全时留空人工填报，不用含 pending 的旧分子/分母冒充。
+- 候选状态缺失/未知、判定引擎异常（`error_code=JUDGE_EXCEPTION`）计入
+  `dataMissing`/待复核并抑制完成率，不默认当作非候选静默剔除。
+- 历史预聚合无严格分项时完成率被抑制，须现场确认后重建预聚合才齐全；
+  重建统一走 `summary_rebuild` 分布式锁。

@@ -29,16 +29,6 @@ export async function fetchDepartments() {
 }
 
 // ---- 指标数据 ----
-export async function fetchIndicators(start, end, dept = 'all', nocache = false) {
-  const url = new URL(`${BASE}/indicators`, window.location.origin);
-  url.searchParams.set('start', start);
-  url.searchParams.set('end', end);
-  url.searchParams.set('dept', dept);
-  if (nocache) url.searchParams.set('_', Date.now());
-  const res = await fetch(`${url.pathname}${url.search}`);
-  return res.json();
-}
-
 // ---- 实时大屏指挥舱 ----
 export async function fetchCommandCenter(period, endPeriod = '', icuUnit = 'all', nocache = false) {
   const url = new URL(`${BASE}/dashboard/command-center`, window.location.origin);
@@ -110,37 +100,6 @@ export async function fetchDetail(code, period, part, icuUnit = 'all', endPeriod
   return res.json();
 }
 
-// ---- AI 分析 ----
-export async function fetchAiAnalysis(indicators, period) {
-  const res = await fetch(`${BASE}/ai/analyze`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ indicators, period }),
-  });
-  return res.json();
-}
-
-// ---- ICU-06 AI 决策复核 ----
-export async function fetchAiDecisions(params = {}) {
-  const qs = new URLSearchParams();
-  if (params.period_start) qs.set('period_start', params.period_start);
-  if (params.period_end) qs.set('period_end', params.period_end);
-  if (params.min_confidence != null) qs.set('min_confidence', params.min_confidence);
-  if (params.limit) qs.set('limit', params.limit);
-  const url = `${BASE}/ai-decisions?${qs.toString()}`;
-  const res = await fetch(url);
-  return res.json();
-}
-
-export async function overrideAiDecision(hisPid, purpose, reason, overriddenBy = '主任') {
-  const res = await fetch(`${BASE}/ai-decisions/override`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ hisPid, purpose, reason, overridden_by: overriddenBy }),
-  });
-  return res.json();
-}
-
 // ---- 手动刷新预聚合 ----
 export async function triggerRefresh(deptCode, year, month, endMonth = month) {
   const params = new URLSearchParams();
@@ -192,21 +151,7 @@ export async function fetchRebuildStatus() {
   return res.json();
 }
 
-export async function triggerRebuild(periods = '', force = false, dept = 'all') {
-  const params = new URLSearchParams();
-  if (periods) params.set('periods', periods);
-  if (force) params.set('force', 'true');
-  if (dept) params.set('dept', dept);
-  const res = await fetch(`${BASE}/admin/trigger-rebuild?${params.toString()}`, { method: 'POST' });
-  return res.json();
-}
-
 // ---- 人工排除 ----
-export async function fetchExclusions(code, period, icuUnit = 'all') {
-  const resp = await fetch(`${BASE}/indicators/${code}/exclusions?period=${period}&icu_unit=` + encodeURIComponent(icuUnit));
-  return resp.json();
-}
-
 export async function addExclusion(code, body) {
   const resp = await fetch(`${BASE}/indicators/${code}/exclusions`, {
     method: 'POST',
@@ -224,21 +169,14 @@ export async function removeExclusion(code, exclusionKey, period, icuUnit = 'all
 }
 
 // ---- V3 Bundle 判定详情 ----
-export async function fetchBundleV3Detail(mrn, period = '') {
-  let url = `${BASE}/bundle/v3/${encodeURIComponent(mrn)}`;
-  if (period) url += `?period=${period}`;
-  const res = await fetch(url);
+// ---- 感染部位（后端 /api/infection_site，按 exclusion_key） ----
+export async function fetchInfectionSite(exclusionKey) {
+  const res = await fetch(`${BASE}/infection_site?exclusion_key=${encodeURIComponent(exclusionKey)}`);
   return res.json();
 }
 
-// ---- 感染部位 ----
-export async function fetchInfectionSite(pid) {
-  const res = await fetch(`${BASE}/bundle/${encodeURIComponent(pid)}/infection-site`);
-  return res.json();
-}
-
-export async function addInfectionSite(pid, body) {
-  const res = await fetch(`${BASE}/bundle/${encodeURIComponent(pid)}/infection-site`, {
+export async function addInfectionSite(body) {
+  const res = await fetch(`${BASE}/infection_site`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -246,38 +184,11 @@ export async function addInfectionSite(pid, body) {
   return res.json();
 }
 
-export async function removeInfectionSite(pid, exclusionKey) {
-  const res = await fetch(`${BASE}/bundle/${encodeURIComponent(pid)}/infection-site/${encodeURIComponent(exclusionKey)}`, {
+export async function removeInfectionSite(recordId, revokedBy = 'system') {
+  const res = await fetch(`${BASE}/infection_site/${encodeURIComponent(recordId)}?revoked_by=${encodeURIComponent(revokedBy)}`, {
     method: 'DELETE',
   });
   return res.json();
 }
 
 // ---- 三层人工覆盖 ----
-export async function fetchBundleOverrides(pid, level = null) {
-  let url = `${BASE}/bundle/${encodeURIComponent(pid)}/overrides`;
-  if (level) url += `?level=${level}`;
-  const res = await fetch(url);
-  return res.json();
-}
-
-export async function addBundleOverride(pid, body) {
-  const res = await fetch(`${BASE}/bundle/${encodeURIComponent(pid)}/overrides`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  return res.json();
-}
-
-export async function removeBundleOverride(overrideKey) {
-  const res = await fetch(`${BASE}/bundle/overrides/${encodeURIComponent(overrideKey)}`, {
-    method: 'DELETE',
-  });
-  return res.json();
-}
-
-export async function fetchBundleOverrideStats(period, icuUnit = 'all') {
-  const res = await fetch(`${BASE}/bundle/override-stats?period=${period}&icu_unit=${encodeURIComponent(icuUnit)}`);
-  return res.json();
-}
