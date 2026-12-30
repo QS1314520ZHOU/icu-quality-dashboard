@@ -64,7 +64,7 @@ def config() -> dict:
         "base_url": base,
         "chat_path": path,
         "api_key": _env("LLM_API_KEY"),
-        "model": _env("LLM_MODEL", "gpt-4o-mini"),
+        "model": _env("LLM_MODEL", "qwen"),
         "thinking": _env("LLM_THINKING", "off").lower(),
         # 推理类任务（脓毒性休克确认）单独设置：思考更准但更慢，需要更多 token 和更长超时
         "thinking_reasoning": _env("LLM_THINKING_REASONING", "on").lower(),
