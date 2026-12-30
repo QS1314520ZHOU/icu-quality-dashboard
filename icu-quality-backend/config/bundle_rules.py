@@ -54,9 +54,9 @@ CG_CONFIRM_DIAG_KEYWORDS = ("脓毒血症", "败血症", "感染性休克")
 # 影响: 分母归属月份，t0 更贴近临床实际
 BUNDLE_DENOM_ANCHOR = "t0"
 
-# ---- 感染证据门控 ----
-# on = 必须有感染证据(I1/I2/I3任一)才进分母；off = 跳过感染证据判定
-# 影响: off 会让任何用升压药的病人都算脓毒症
+# ---- 感染证据门控（定版，不可关闭） ----
+# 感染证据 I1/I2/I3 任一且 I1 诊断感染依据为进正式分母硬门槛，
+# 由候选判定（config/candidate_rules.py）统一把关；此常量仅兼容旧引用。
 INFECTION_GATE = "on"
 
 # ---- 第一步 A1 规则 ----
@@ -74,15 +74,12 @@ AB_PICK = "latest_in_window"
 # 影响: all_drugs 会把溶媒计入，高估复苏量
 FLUID_SCOPE = "crystalloid_colloid_only"
 
-# ---- 休克确认规则 ----
-# s3 = K2(升压药) 或 [K1(乳酸≥2) 且 map_min<70] —— Sepsis-3 口径（当前默认）：
-#      · 在用升压药即确认休克，MAP/乳酸数值不得否决（"用药把 MAP 维持住"的病人入组）；
-#      · 未用升压药者必须乳酸≥2 且确有低血压，单纯乳酸升高不入组；
-#      · MAP>65/70 且未用升压药者不入组（是脓毒症不是休克）。
-# or / and = 旧 K1/K2 二值组合口径（兼容保留）
-# 影响: ICU-05 休克确认/Bundle 门控/正式分母(shadow 口径)/排除原因码；
-#       术后常规升压药虚高靠人工排除码 candidate_exclusion.postop_routine_vasopressor 处理
-SHOCK_RULE = "s3"
+# ---- 休克信号规则（定版，与 sepsis 一致，不可配置改宽/改严） ----
+# 休克信号 = 用升压药，或（乳酸≥2 且 MAP≤65）。
+# 不是 K1 且 K2 两者都要；单纯乳酸升高或单纯 MAP 低都不算休克信号。
+# 进正式分母还须诊断入口分层 + 感染(I1 硬门槛) + 器官障碍 + 诊断不冲突，
+# 由候选判定统一把关，本函数只判休克信号一腿。
+SHOCK_RULE = "vaso_or_lactate_ge2_map_le65"
 
 # ---- 感染部位确认 ----
 # True = 必须确认感染部位才进分母；False = 不要求
@@ -113,18 +110,14 @@ BLOOD_CULTURE_KEYWORDS = B2_CULTURE_KEYWORDS
 
 
 def septic_shock_confirmed(v3) -> bool:
-    """按 SHOCK_RULE 判断 v3 结果是否确认脓毒性休克（summary/引擎门控/原因码共用）。
+    """休克信号是否成立（旧名兼容）: 用升压药，或乳酸≥2 且 MAP≤65。
 
-    - "s3": K2(升压药) 或 [K1(乳酸≥2) 且 map_min<70]
-    - "or"/"and": 旧 K1/K2 二值组合
+    只判休克信号一腿，不等于进正式分母（还须诊断入口/感染 I1/
+    器官障碍/诊断不冲突，见 config/candidate_rules.py）。
     """
     v3 = v3 or {}
-    k1 = v3.get("k1") is True
-    k2 = v3.get("k2") is True
-    if SHOCK_RULE == "s3":
-        map_min = v3.get("map_min")
-        hypotension = map_min is not None and map_min < 70
-        return k2 or (k1 and hypotension)
-    if SHOCK_RULE == "or":
-        return k1 or k2
-    return k1 and k2
+    if v3.get("k2") is True:
+        return True
+    map_min = v3.get("map_min")
+    return bool(v3.get("k1") is True
+                and map_min is not None and map_min <= 65)

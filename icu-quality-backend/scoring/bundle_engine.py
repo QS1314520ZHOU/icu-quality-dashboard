@@ -5,13 +5,16 @@ Bundle 判定引擎 V3 — 纯函数。
 判定项只返回 True / False / None (None 不等于 False)。
 缺失数据返回 None + data_quality_flags，不得回退为 0 或空值。
 
-v3 判定项:
-  器官障碍: S1(氧合指数<300) S2(GCS<13) S3(MAP<70) S4(血管活性药)
-  感染证据: I1(诊断关键词) I2(抗生素执行) I3(病原学送检)
-  休克确认: K1(乳酸≥2) K2(需要升压)
+v3 判定项（与 sepsis 定版对齐）:
+  器官障碍: S1(氧合指数<300) S2(GCS<13) S3(MAP≤65) S4(血管活性药)
+  感染证据: I1(诊断感染线索，条款级判读) I2(抗生素执行) I3(病原学送检)
+  休克信号: K2(用升压药) 或 [K1(乳酸≥2) 且 MAP≤65]，不是 K1∧K2
+  诊断入口: 明确休克/脓毒症/部位感染分层 + 冲突（candidate_rules）
   第一步:   A1(乳酸测定)
   第二步:   B1(抗生素时间) B2(培养时间:痰/尿/血任一) B3(B1∧B2∧B1晚于B2)
-  第三步:   C1(MAP<70触发) C2(乳酸≥4触发) C3(液体达标)
+  第三步:   C1(MAP≤65触发) C2(乳酸≥4触发) C3(液体达标)
+  门控只产出证据与原因码，Bundle 窗口始终判定（完成情况未知进分母
+  不进分子靠 finish=None 单列，不能因门控未过把窗口判没）。
 """
 from __future__ import annotations
 
@@ -170,16 +173,16 @@ def judge_S2_gcs(gcs: Optional[int]) -> Optional[bool]:
 
 
 def judge_S3_map(map_value: Optional[float]) -> Optional[bool]:
-    """S3: 平均动脉压 < 70 mmHg (有创+无创混合，窗口内最低值)"""
+    """S3: 平均动脉压 ≤ 65 mmHg (有创+无创混合，窗口内最低值)"""
     if map_value is None:
         return None
-    return map_value < 70
+    return map_value <= 65
 
 
 def judge_S4_vasopressor(has_vasopressor: Optional[bool]) -> Optional[bool]:
-    """S4: 血管活性药 VASO_WIDE 口径 (存在即成立)"""
+    """S4: 血管活性药 VASO_WIDE 口径 (存在即成立; 未知保持 None 待复核)"""
     if has_vasopressor is None:
-        return False  # 缺失处理: false
+        return None
     return has_vasopressor
 
 
@@ -188,24 +191,28 @@ def judge_S4_vasopressor(has_vasopressor: Optional[bool]) -> Optional[bool]:
 # ============================================================
 
 def judge_I1_infection_diag(diagnosis_text: Optional[str]) -> Optional[bool]:
-    """I1: 诊断含感染关键词 (入院/入科/病程诊断)"""
+    """I1: 诊断有感染依据（条款级判读: 否定/既往不算，待排算线索）。
+
+    与 sepsis infectionDiagnosis 同口径，前 5 条诊断条款。
+    无诊断文本 → False（无依据，进正式分母硬门槛不放行）。
+    """
     if not diagnosis_text:
-        return False  # 缺失处理: false
-    text_lower = diagnosis_text.lower()
-    return any(kw in text_lower for kw in INFECTION_DIAG_KEYWORDS)
+        return False
+    from config.candidate_rules import infection_diagnosis_clue
+    return infection_diagnosis_clue(diagnosis_text)
 
 
 def judge_I2_antibiotic(has_antibiotic: Optional[bool]) -> Optional[bool]:
-    """I2: 抗感染治疗执行 (窗口内有执行)"""
+    """I2: 抗感染治疗执行 (窗口内有执行; 未知保持 None)"""
     if has_antibiotic is None:
-        return False
+        return None
     return has_antibiotic
 
 
 def judge_I3_culture(has_culture: Optional[bool]) -> Optional[bool]:
-    """I3: 病原学送检 (窗口内有送检)"""
+    """I3: 病原学送检 (窗口内有送检; 未知保持 None)"""
     if has_culture is None:
-        return False
+        return None
     return has_culture
 
 
@@ -221,9 +228,9 @@ def judge_K1_lactate(lactate: Optional[float]) -> Optional[bool]:
 
 
 def judge_K2_pressor_needed(has_vasopressor: Optional[bool]) -> Optional[bool]:
-    """K2: 是否需要升压 VASO_WIDE 口径"""
+    """K2: 是否在用升压药 VASO_WIDE 口径（状态未知保持 None 待复核）"""
     if has_vasopressor is None:
-        return False
+        return None
     return has_vasopressor
 
 
@@ -293,10 +300,10 @@ def judge_B3_step2(
 
 
 def judge_C1_map_trigger(map_value: Optional[float]) -> Optional[bool]:
-    """C1: MAP < 70 (触发项)"""
+    """C1: MAP ≤ 65 (液体复苏触发项，与 sepsis 同阈值)"""
     if map_value is None:
         return None
-    return map_value < 70
+    return map_value <= 65
 
 
 def judge_C2_lactate_trigger(lactate_max: Optional[float]) -> Optional[bool]:
@@ -410,62 +417,83 @@ def judge_bundle_v3(patient_data: Dict[str, Any]) -> Dict[str, Any]:
 
     t0 = patient_data.get("t0")
     if not t0:
-        return {"bundle_1h": None, "bundle_3h": None,
+        return {"bundle_1h": None, "bundle_3h": None, "bundle_6h": None,
                 "gate": {"reason": "NO_T0", "is_septic_shock": None,
                          "has_infection": None, "has_organ_dysfunction": None}}
 
-    # ---- 门控判定 ----
+    # ---- 门控证据（诊断入口 + 休克信号 + 感染 + 器官） ----
+    # 升压药状态 unknown → K2/S4 未知（待复核），不得当未用药
+    vaso_tri = patient_data.get("has_vasopressor")
+    if patient_data.get("vasopressor_status") == "unknown":
+        vaso_tri = None
     # 器官障碍 S1-S4
     s1 = judge_S1_pfratio(patient_data.get("pf_ratio_min"))
     s2 = judge_S2_gcs(patient_data.get("gcs_min"))
     s3 = judge_S3_map(patient_data.get("map_min"))
-    s4 = judge_S4_vasopressor(patient_data.get("has_vasopressor"))
+    s4 = judge_S4_vasopressor(vaso_tri)
 
     # 感染证据 I1-I3
     i1 = judge_I1_infection_diag(patient_data.get("diagnosis_text"))
     i2 = judge_I2_antibiotic(patient_data.get("has_antibiotic"))
     i3 = judge_I3_culture(patient_data.get("has_culture"))
 
-    # 休克确认 K1-K2
+    # 休克信号两腿 K1/K2
     k1 = judge_K1_lactate(patient_data.get("lactate_initial"))
-    k2 = judge_K2_pressor_needed(patient_data.get("has_vasopressor"))
+    k2 = judge_K2_pressor_needed(vaso_tri)
+
+    from config.candidate_rules import diagnosis_entry, shock_signal
+
+    def _tri_any(vals):
+        if any(v is True for v in vals):
+            return True
+        if vals and all(v is False for v in vals):
+            return False
+        return None
+
+    has_organ_dysfunction = _tri_any([s1, s2, s3, s4])
+    has_infection = _tri_any([i1, i2, i3])
+    map_min = patient_data.get("map_min")
+    map_low = None if map_min is None else map_min <= 65
+    shock = shock_signal(k2, k1, map_low)
+    entry = diagnosis_entry(patient_data.get("diagnosis_text") or "")
+    tier, conflict = entry["tier"], entry["conflict"]
+    entry_ok = tier in ("explicit_shock", "sepsis")
+
+    # 门控原因码（与候选判定同序; 候选引擎含 SOFA-2 器官来源，
+    # 最终 candidate_status/reason 以候选引擎为准，db 层回填）
+    if conflict and (entry_ok or shock is True):
+        gate_reason = "DIAGNOSIS_CONFLICT"
+    elif has_organ_dysfunction is False:
+        gate_reason = "NO_ORGAN_DYSFUNCTION"
+    elif shock is False:
+        gate_reason = "NO_SHOCK_SIGNAL"
+    elif shock is True and has_organ_dysfunction is True:
+        if not entry_ok:
+            gate_reason = ("NO_DIAGNOSIS_ENTRY" if has_infection is True
+                           else "NO_INFECTION_EVIDENCE")
+        elif has_infection is not True or i1 is not True:
+            gate_reason = "NO_INFECTION_EVIDENCE"
+        else:
+            gate_reason = None
+    elif shock is True and has_infection is not True:
+        gate_reason = "NO_INFECTION_EVIDENCE"
+    else:
+        gate_reason = "INSUFFICIENT_EVIDENCE"
 
     gate = {
         "s1": s1, "s2": s2, "s3": s3, "s4": s4,
         "i1": i1, "i2": i2, "i3": i3,
         "k1": k1, "k2": k2,
-        "is_septic_shock": None,
-        "has_infection": None,
-        "has_organ_dysfunction": None,
+        # is_septic_shock 旧字段名兼容: 现为休克信号成立（不等于进分母）
+        "is_septic_shock": shock is True,
+        "shock_signal": shock,
+        "diagnosis_entry": entry,
+        "diagnosis_tier": tier,
+        "diagnosis_conflict": conflict,
+        "has_infection": has_infection,
+        "has_organ_dysfunction": has_organ_dysfunction,
+        "reason": gate_reason,
     }
-
-    # 器官障碍门控: S1-S4 任一成立
-    has_organ_dysfunction = (s1 is True) or (s2 is True) or (s3 is True) or (s4 is True)
-    gate["has_organ_dysfunction"] = has_organ_dysfunction
-    if not has_organ_dysfunction:
-        gate["reason"] = "NO_ORGAN_DYSFUNCTION"
-        return {"bundle_1h": None, "bundle_3h": None, "gate": gate}
-
-    # 感染证据门控: I1/I2/I3 任一
-    # #5: INFECTION_GATE 配置
-    if _br.INFECTION_GATE == "off":
-        gate["infection_gate"] = "off"
-        has_infection = True  # 跳过感染证据判定
-    else:
-        has_infection = (i1 is True) or (i2 is True) or (i3 is True)
-    gate["has_infection"] = has_infection
-    if not has_infection:
-        gate["reason"] = "NO_INFECTION_EVIDENCE"
-        return {"bundle_1h": None, "bundle_3h": None, "gate": gate}
-
-    # 脓毒性休克确认: bundle_rules.SHOCK_RULE（默认 s3 = K2 或 K1∧map_min<70）
-    # #5: SHOCK_RULE 配置 —— 口径单点收敛在 septic_shock_confirmed
-    has_septic_shock = _br.septic_shock_confirmed(
-        {"k1": k1, "k2": k2, "map_min": patient_data.get("map_min")})
-    gate["is_septic_shock"] = has_septic_shock
-    if not has_septic_shock:
-        gate["reason"] = "NOT_SEPTIC_SHOCK"
-        return {"bundle_1h": None, "bundle_3h": None, "gate": gate}
 
     # ---- Bundle 时间窗判定 ----
     # #8: w1h 和 w3h 各自独立提供数据

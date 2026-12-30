@@ -476,20 +476,23 @@ class TestShadowInvariants:
 
 
 # ============================================================
-# Issue 3 补充: classify_candidate 使用 review_shock_signal
+# Issue 3 补充: 升压药 unknown 作复核信号进候选判定
 # ============================================================
 
 class TestClassifyCandidateWithReview:
-    """验证 classify_candidate 正确接收 review_shock_signal"""
+    """升压药状态 unknown 不作电子确认、作复核信号（更细规则保留）"""
 
     def test_classify_uses_review_signal(self):
-        """classify_candidate 的 has_shock_signal 参数使用 review_shock_signal"""
         from scoring.candidate_engine import extract_candidate
-        import inspect
-        source = inspect.getsource(extract_candidate)
-
-        # 验证: has_shock_signal = review_shock_signal
-        assert "has_shock_signal = review_shock_signal" in source
+        r = extract_candidate(
+            diagnosis_text="脓毒症",
+            infection_evidence={"i1": True, "i2": False, "i3": False},
+            vasopressor_status="unknown",
+            lactate_value=1.0, map_value=80,
+        )
+        assert r["shock_signal"] is None
+        assert r["review_shock_signal"] is True
+        assert r["candidate_status"] == "pending_review"
 
     def test_determine_clinical_confirmation_params(self):
         """determine_clinical_confirmation 正确接收参数"""

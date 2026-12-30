@@ -908,7 +908,7 @@ def _icu05_strict_from_bundle(bundle_data, dept_codes, period, hour):
     """由 get_bundle_data_v2 结果算 ICU-05 严格分项（人工排除后）。
 
     与 summary._compute_icu05 Step 5b 同口径：pending_review 单列
-    不进分母，状态缺失/引擎异常/完成状态未知抑制完成率。
+    不进分母，完成情况未知进分母不进分子，状态缺失/引擎异常抑制完成率。
     """
     from scoring.strict_denominator import compute_strict_denominator
     from config.candidate_rules import CANDIDATE_RULE_VERSION
@@ -1520,6 +1520,9 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
                 "finish_path": v3.get("finish_path", ""),
                 "has_lactate_recheck": v3.get("has_lactate_recheck"),
                 "is_septic_shock": v3.get("is_septic_shock"),
+                "shock_signal": v3.get("shock_signal"),
+                "diagnosis_tier": v3.get("diagnosis_tier"),
+                "diagnosis_conflict": v3.get("diagnosis_conflict"),
                 "a1": v3.get("a1"), "b3": v3.get("b3"),
                 "c1": v3.get("c1"), "c2": v3.get("c2"), "c3": v3.get("c3"),
                 "k1": v3.get("k1"), "k2": v3.get("k2"),
@@ -1638,14 +1641,14 @@ def query_detail(code: str, period: str, part: str, icu_unit: str = "all"):
             for d in den_patients:
                 mrn = d.get("mrn", "")
                 v3 = d.get("v3") or {}
-                # 候选池: 显示所有候选患者(含pending_review)
-                # 候选池含 pending_review（单独统计，不进正式分母）
-                # 兼容旧逻辑: 如果没有candidate引擎结果，用is_septic_shock
+                # 候选池: 只显示候选判定患者（high/probable 进正式分母，
+                # pending_review 单独统计不进分母）。休克信号单腿成立
+                # 但候选判定 not_candidate 者不得混入分母明细。
                 candidate_status = (d.get("candidate_status")
                                     or (v3.get("candidate_info") or {}).get("candidate_status")
                                     or v3.get("candidate_status"))
-                is_candidate = d.get("is_septic_shock_candidate") or v3.get("is_septic_shock_candidate", False)
-                if not is_candidate and candidate_status == "not_candidate" and not v3.get("is_septic_shock"):
+                if candidate_status not in (
+                        "high_probability", "probable", "pending_review"):
                     continue
                 # 获取 admission_type
                 sc_pid = d.get("sc_pid")
@@ -3394,9 +3397,11 @@ def indicator_detail(code: str, period: str, part: str, icu_unit: str = "all", e
             source_desc = (f"分子：{h} 内完成 Bundle 三步的患者 — "
                            "①乳酸测定 ②先做培养（痰/尿/血任一）、再用抗生素 ③液体复苏达标（1h窗有液体即可，3h/6h窗≥1500ml）")
         else:
-            source_desc = ("分母：入院 24h 内进 ICU、且确诊脓毒性休克的患者 — "
-                           "同时满足 ①器官障碍（氧合/GCS/MAP/升压药任一）②感染证据（诊断/抗感染/病原学送检任一）"
-                           "③乳酸≥2 且在用升压药；T0 = 入科首条医嘱时间")
+            source_desc = ("分母：感染性休克患者（人工排除后）— 诊断入口（明确休克诊断为高度可能、"
+                           "脓毒症诊断须叠加休克信号为较可能，部位感染单独不够只待复核）"
+                           "＋休克信号（用升压药，或乳酸≥2 且 MAP≤65）＋感染证据（诊断/抗感染/病原学送检任一，"
+                           "且诊断须有感染依据）＋器官障碍至少一项＋诊断不冲突；"
+                           "待复核不进分母，完成情况未知进分母不进分子；T0 = 入科首条医嘱时间")
     elif code == "ICU-06":
         source_desc = (f"分子：来自 VI_ICU_ZYYZ 培养类检验医嘱，首次抗生素前有病原学送检的患者（送检≤首剂时间）" if part == "numerator"
             else f"分母：来自 drugExe 抗菌药执行记录，经三层判定（A感染信号→B围术期→C短疗程→AI灰区）确认治疗目的，已剔除预防性用药")

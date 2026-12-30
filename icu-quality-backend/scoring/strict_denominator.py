@@ -1,12 +1,13 @@
 """ICU-05 严格口径正式分母（唯一分项计算处）。
 
-已定临床决策（严格口径）：
+已定临床决策（严格口径 + 文献口径）：
 - pending_review 不进正式分母、单独统计、不混入完成率；
-- 正式分母只含已确认纳入（high_probability / probable）且完成状态
-  可判定（Bundle finish 为 True/False）的病例；
-- 已确认但完成状态未知（finish=None，数据缺失无法判定）不进分母、
-  不按未完成处理，计入 notEvaluable 并使 denominatorComplete=False
-  （分项虽已单列，但正式完成率会因排除未知完成者而失真，须抑制）；
+- 正式分母只含已确认纳入（high_probability / probable）病例
+  （诊断感染依据/诊断不冲突已在候选判定内把关，人工排除由调用方先行）；
+- Bundle 完成情况未知（finish=None）进分母不进分子，unknownCompletion
+  单列（分母=感染性休克总数，分子=全部完成）；
+  strictDenominator = formalCompleted + formalIncomplete + unknownCompletion，
+  未知完成本身不使 denominatorComplete=False；
 - 未知候选状态计 notEvaluable、候选状态缺失计 dataMissing，
   两者均使 denominatorComplete=False（分类不完整，分母可能低估）；
 - not_candidate 不纳入，不计入 rawDenominator；
@@ -101,12 +102,9 @@ def compute_strict_denominator(patients, hour=None, rule_version=None):
             elif finish is False:
                 incomplete += 1
             else:
-                # 完成状态未知：不进分母、不按未完成，单列不可评估；
-                # 排除未知完成者会使完成率失真，抑制正式完成率。
+                # 完成情况未知：进分母不进分子（文献口径），单列
+                # unknownCompletion，不计 notEvaluable、不抑制完成率。
                 unknown_completion += 1
-                not_evaluable += 1
-                complete = False
-                incomplete_reasons.append("已确认病例 Bundle 完成状态未知")
         elif status in EXCLUDED_STATUSES:
             not_candidate += 1
         elif status == "":
@@ -118,7 +116,7 @@ def compute_strict_denominator(patients, hour=None, rule_version=None):
             complete = False
             incomplete_reasons.append(f"未知候选状态: {status}")
 
-    strict_denominator = completed + incomplete
+    strict_denominator = completed + incomplete + unknown_completion
     raw_denominator = strict_denominator + pending + not_evaluable + data_missing
 
     if not complete:
@@ -148,7 +146,8 @@ def compute_strict_denominator(patients, hour=None, rule_version=None):
         "evaluatedCount": len(patients),
         "denominatorBasis": (
             "严格口径（人工排除后）：正式分母=已确认纳入"
-            "（high_probability/probable）且完成状态可判定者；"
+            "（high_probability/probable）全部病例"
+            "=完成+未完成+完成情况未知（未知进分母不进分子）；"
             "pending_review 单独统计不进分母；rawDenominator 为"
             "严格分母+待复核+不可评估+数据缺失（不含 not_candidate）"
         ),

@@ -1,33 +1,45 @@
 """
-脓毒性休克候选提取引擎。
-高召回提取候选患者，与临床确认状态分离。
+脓毒性休克候选提取引擎（ICU-05 进分母整套判定，与 sepsis 定版对齐）。
 
-设计原则:
-  - 高召回: 不确定状态不提前删除
-  - 候选信号与临床确认分开
-  - 候选通道、阈值和优先级配置化、版本化
-  - 原始证据可追溯
-  - 假阳性可以人工排除
+判定（config/candidate_rules.derive_candidate_status 唯一实现）:
+  诊断入口分层（明确休克=高度可能入口 / 脓毒症=较可能入口 /
+  部位感染只待复核 / 否定·待排·既往不算入口 / 冲突待复核）
+  + 休克信号（升压药，或乳酸≥2 且 MAP≤65）
+  + 感染证据 I1/I2/I3 任一且 I1 为硬门槛
+  + 器官功能障碍至少一项
+  → high_probability / probable 进正式分母（人工排除后），
+    pending_review 单独统计不进分母，not_candidate 不纳入。
+
+quality 更细规则保留: 升压药状态 unknown 不作电子确认、作复核信号;
+SOFA-2≥2 可作器官障碍来源（补充发现只到 pending，不越过诊断入口）。
 """
 from __future__ import annotations
 
 import logging
-from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import List, Optional
 
 from config.candidate_rules import (
     CANDIDATE_RULE_VERSION,
-    CHANNEL_PRIORITY,
-    DIAGNOSIS_POSITIVE_KEYWORDS,
-    DIAGNOSIS_NEGATIVE_KEYWORDS,
-    SEPTIC_SHOCK_DIAGNOSIS_KEYWORDS,
-    SEPSIS_ONLY_DIAGNOSIS_KEYWORDS,
-    LACTATE_STRICT_GT,
+    LACTATE_HIGH_THRESHOLD,
+    MAP_LOW_THRESHOLD,
     classify_candidate,
     determine_clinical_confirmation,
+    diagnosis_entry,
+    infection_diagnosis_clue,
+    shock_signal,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _tri_any(values):
+    """三态 OR: 任一 True→True; 全部 False→False; 其余→None。"""
+    vals = list(values)
+    if any(v is True for v in vals):
+        return True
+    if vals and all(v is False for v in vals):
+        return False
+    return None
 
 
 def extract_candidate(
@@ -56,28 +68,17 @@ def extract_candidate(
     2. 传入 v3_result + clinical_layer (用于 summary.py 集成)
 
     Returns:
-        候选提取完整结果，包含:
-        - is_septic_shock_candidate: bool
-        - candidate_status: high_probability | probable | pending_review | not_candidate
-        - candidate_pathways: list[str]
-        - candidate_reasons: list[str]
-        - supporting_evidence: list[str]
-        - missing_evidence: list[str]
-        - conflicting_evidence: list[str]
-        - infection_evidence: dict
-        - organ_dysfunction_evidence: dict
-        - shock_evidence: dict
-        - clinical_confirmation_status: confirmed | pending_review | not_confirmed | insufficient
-        - sofa2_current / sofa2_baseline / delta_sofa2
-        - classic_sofa_current
-        - rule_version: str
+        is_septic_shock_candidate / candidate_status
+        (high_probability|probable|pending_review|not_candidate) /
+        candidate_pathways / candidate_reasons / reason_code /
+        diagnosis_entry {tier, conflict} / shock_signal (三态) /
+        supporting/missing/conflicting_evidence / infection_evidence /
+        organ_dysfunction_evidence / shock_evidence /
+        clinical_confirmation_status / sofa2_* / rule_version 等。
     """
     # ---- 适配器: 从 v3_result 提取参数 ----
-    # #fix: `or` 会吞掉 False (definitive negative), 必须用 is not None 保护
     if v3_result is not None:
-        # 从 v3_result 提取感染证据
         if infection_evidence is None:
-            # #fix: 不用 `or` — False 是有效判定值 (明确无感染), 不得被后续 None 覆盖
             i1 = v3_result.get("i1")
             if i1 is None:
                 i1 = (v3_result.get("infection_evidence") or {}).get("i1")
@@ -87,14 +88,8 @@ def extract_candidate(
             i3 = v3_result.get("i3")
             if i3 is None:
                 i3 = (v3_result.get("infection_evidence") or {}).get("i3")
-            has_infection = (i1 is True) or (i2 is True) or (i3 is True)
-            infection_evidence = {
-                "has_infection": has_infection,
-                "i1": i1, "i2": i2, "i3": i3,
-            }
+            infection_evidence = {"i1": i1, "i2": i2, "i3": i3}
 
-        # 升压药
-        # #fix: 不用 `or` — False 是有效判定值, 不得被后续 None/False 覆盖
         if not has_vasopressor_wide:
             k2_val = v3_result.get("k2")
             if k2_val is not None:
@@ -103,37 +98,33 @@ def extract_candidate(
                 has_vasopressor_wide = bool(v3_result.get("has_vasopressor"))
         if not has_vasopressor_strict:
             has_vasopressor_strict = bool(v3_result.get("has_vasopressor_strict"))
-        # 升压药状态: unknown 作为复核信号，不得作为电子确认依据
         if vasopressor_status is None:
-            vasopressor_status = v3_result.get("vasopressor_status", "active" if has_vasopressor_wide else "inactive")
+            vasopressor_status = v3_result.get(
+                "vasopressor_status",
+                "active" if has_vasopressor_wide else "inactive")
 
-        # 乳酸
         if lactate_value is None:
-            lac = v3_result.get("lactate_initial") or v3_result.get("lactate_value")
+            lac = v3_result.get("lactate_initial")
+            if lac is None:
+                lac = v3_result.get("lactate_value")
             if lac is not None:
                 lactate_value = float(lac)
 
-        # MAP
         if map_value is None:
-            m = v3_result.get("map_min") or v3_result.get("map_value")
+            m = v3_result.get("map_min")
+            if m is None:
+                m = v3_result.get("map_value")
             if m is not None:
                 map_value = float(m)
 
-        # SOFA 结果 — 兼容嵌套结构 v3["sofa"]["sofa2"] 和旧平铺 v3["sofa2"]
         if sofa2_result is None:
             sofa_container = v3_result.get("sofa") or {}
-            sofa2_result = (
-                sofa_container.get("sofa2")
-                or v3_result.get("sofa2")
-            )
+            sofa2_result = sofa_container.get("sofa2") or v3_result.get("sofa2")
         if classic_sofa_result is None:
             sofa_container = v3_result.get("sofa") or {}
             classic_sofa_result = (
-                sofa_container.get("classic")
-                or v3_result.get("classic")
-            )
+                sofa_container.get("classic") or v3_result.get("classic"))
 
-        # S1-S4 信号
         if s1_s4_signals is None:
             s1_s4_signals = {}
             for i in range(1, 5):
@@ -142,104 +133,97 @@ def extract_candidate(
                 if val is not None:
                     s1_s4_signals[key] = val
 
-        # 液体复苏
         if has_fluid_resuscitation is None:
             has_fluid_resuscitation = v3_result.get("fluid_resuscitated")
 
-        # 诊断文本
         if diagnosis_text is None:
             diagnosis_text = v3_result.get("diagnosis_text") or ""
 
-        # 高级支持
         if not has_advanced_support:
             has_advanced_support = v3_result.get("has_advanced_support") or False
+
     reasons = []
     supporting = []
     missing = []
     conflicting = []
 
-    # ---- 升压药状态: unknown 作为复核信号 ----
-    # unknown 不得作为电子确认依据 (has_vasopressor_wide 仍为 False)
-    # 但必须进入 missing_evidence 供人工复核
+    # ---- 升压药三态: active=True / unknown=None（复核信号）/ 其余按 wide ----
     if vasopressor_status == "unknown":
+        vasopressor = None
         missing.append("升压药状态未知 (无动作记录)，需人工复核")
+    elif vasopressor_status == "active" or has_vasopressor_wide:
+        vasopressor = True
+        supporting.append("评估时点有升压药使用 (active)")
+    else:
+        vasopressor = False
 
-    # ---- 感染证据 ----
+    # ---- 诊断入口分层（条款级，否定/待排/既往不算入口） ----
+    entry = diagnosis_entry(diagnosis_text or "")
+    tier = entry["tier"]
+    conflict = entry["conflict"]
+    has_septic_shock_diagnosis = tier == "explicit_shock"
+    has_sepsis_only_diagnosis = tier == "sepsis"
+    has_diagnosis = tier in ("explicit_shock", "sepsis")
+    diagnosis_details = {
+        "text": diagnosis_text or "",
+        "tier": tier,
+        "conflict": conflict,
+        "matched_keywords": entry["matched_keywords"],
+        "is_septic_shock": has_septic_shock_diagnosis,
+        "is_sepsis_only": has_sepsis_only_diagnosis,
+    }
+    if has_diagnosis:
+        supporting.append(
+            "诊断入口: " + ("明确休克诊断" if has_septic_shock_diagnosis
+                            else "脓毒症诊断（须叠加休克信号）"))
+        reasons.append("通道A: 诊断入口")
+    elif tier == "site_infection":
+        supporting.append("部位感染诊断（单独不够进分母，只待复核）")
+    if conflict:
+        conflicting.append("诊断冲突: 正向休克/脓毒症诊断被否定条款推翻，待复核不进分母")
+
+    # ---- 感染证据 I1/I2/I3 三态; I1 缺失时由诊断文本补判 ----
     if infection_evidence is None:
         infection_evidence = {}
-    has_infection = infection_evidence.get("has_infection")
+    i1 = infection_evidence.get("i1")
+    i2 = infection_evidence.get("i2")
+    i3 = infection_evidence.get("i3")
+    if i1 is None and diagnosis_text:
+        i1 = infection_diagnosis_clue(diagnosis_text)
+    has_infection = _tri_any([i1, i2, i3])
+    if has_infection is None:
+        # 调用方只给 has_infection 汇总值时沿用（i1 仍未知，硬门槛不放行）
+        has_infection = infection_evidence.get("has_infection")
+    if i1 is True:
+        supporting.append("I1 诊断有感染依据")
+    elif i1 is not True:
+        missing.append("I1 诊断感染依据未确认（进正式分母硬门槛）")
+    if has_infection is not True:
+        missing.append("感染证据 I1/I2/I3 未确认")
 
-    # ---- 明确诊断检查 (通道A) ----
-    # 区分脓毒性休克诊断和脓毒症诊断
-    # 关键: 先匹配脓毒性休克(更长的词)，再匹配脓毒症(更短的词)
-    # 使用"最长匹配优先"避免"脓毒症"误匹配"脓毒性休克"
-    has_diagnosis = False
-    has_septic_shock_diagnosis = False
-    has_sepsis_only_diagnosis = False
-    diagnosis_details = {}
-    if diagnosis_text:
-        diag_lower = diagnosis_text.lower()
-        # 检查否定关键词
-        has_negative = any(kw in diag_lower for kw in DIAGNOSIS_NEGATIVE_KEYWORDS)
-        # 先检查脓毒性休克关键词 (更具体的匹配)
-        matched_shock = [kw for kw in SEPTIC_SHOCK_DIAGNOSIS_KEYWORDS if kw in diag_lower]
-        # 再检查脓毒症关键词，但排除已匹配的休克关键词的子串
-        matched_sepsis = []
-        for kw in SEPSIS_ONLY_DIAGNOSIS_KEYWORDS:
-            if kw in diag_lower:
-                # 检查这个关键词是否是某个已匹配休克关键词的子串
-                is_substring_of_shock = any(kw in skw for skw in matched_shock)
-                if not is_substring_of_shock:
-                    matched_sepsis.append(kw)
-
-        if (matched_shock or matched_sepsis) and not has_negative:
-            has_diagnosis = True
-            if matched_shock:
-                has_septic_shock_diagnosis = True
-            if matched_sepsis and not matched_shock:
-                has_sepsis_only_diagnosis = True
-            diagnosis_details["text"] = diagnosis_text
-            diagnosis_details["matched_keywords"] = matched_shock + matched_sepsis
-            diagnosis_details["is_septic_shock"] = has_septic_shock_diagnosis
-            diagnosis_details["is_sepsis_only"] = has_sepsis_only_diagnosis
-            supporting.append("明确诊断: " + ", ".join(matched_shock + matched_sepsis))
-            reasons.append("通道A: 明确诊断")
-        elif (matched_shock or matched_sepsis) and has_negative:
-            conflicting.append("诊断文本同时包含肯定和否定关键词")
-        elif has_negative:
-            missing.append("诊断文本包含否定关键词")
-
-    # ---- 乳酸判定 (三态: True/False/None) ----
-    # True: 乳酸已测且 > 2
-    # False: 乳酸已测且 <= 2
-    # None: 乳酸缺失或不可用
-    lactate_gt_2 = None
+    # ---- 乳酸 ≥2 / MAP ≤65 三态 ----
+    lactate_high = None
     lactate_status = "missing"
     if lactate_value is not None:
-        lactate_gt_2 = lactate_value > LACTATE_STRICT_GT
-        if lactate_gt_2:
+        lactate_high = lactate_value >= LACTATE_HIGH_THRESHOLD
+        if lactate_high:
             lactate_status = "met"
-            supporting.append(f"乳酸 {lactate_value:.1f} mmol/L > {LACTATE_STRICT_GT}")
-        elif lactate_value == LACTATE_STRICT_GT:
-            lactate_status = "borderline"
-            conflicting.append(f"乳酸恰好等于 {LACTATE_STRICT_GT} mmol/L (边界值)")
+            supporting.append(
+                f"乳酸 {lactate_value:.1f} mmol/L ≥ {LACTATE_HIGH_THRESHOLD:g}")
         else:
             lactate_status = "measured_not_met"
-            # 乳酸 <= 2 不算缺失，只是不满足
     else:
-        lactate_status = "missing"
         missing.append("乳酸数据缺失")
 
-    # ---- MAP ----
-    map_below_65 = None
+    map_low = None
     if map_value is not None:
-        map_below_65 = map_value < 65
-        if map_below_65:
-            supporting.append(f"MAP {map_value:.0f} mmHg < 65")
+        map_low = map_value <= MAP_LOW_THRESHOLD
+        if map_low:
+            supporting.append(f"MAP {map_value:.0f} mmHg ≤ {MAP_LOW_THRESHOLD}")
     else:
         missing.append("MAP 数据缺失")
 
-    # ---- SOFA-2 ----
+    # ---- SOFA ----
     sofa2_score = None
     sofa2_status = "insufficient"
     sofa2_components = {}
@@ -247,165 +231,168 @@ def extract_candidate(
     if sofa2_result:
         sofa2_score = sofa2_result.get("sofa2_score")
         sofa2_status = sofa2_result.get("result_status", "insufficient")
-        sofa2_components = sofa2_result.get("components", {})
+        sofa2_components = sofa2_result.get("components", {}) or {}
         sofa2_completeness = sofa2_result.get("completeness", 0.0)
-
-    # ---- 经典 SOFA ----
     classic_score = None
     if classic_sofa_result:
         classic_score = classic_sofa_result.get("sofa_score")
 
-    # ---- 器官功能异常 ----
-    has_organ_dysfunction = False
+    # ---- 器官功能障碍三态: S1-S4 / SOFA-2≥2 / MAP≤65(S3) / 升压药(S4) ----
     organ_evidence = {}
-
-    # S1-S4 信号
+    organ_signals = []
     if s1_s4_signals:
-        for key, val in s1_s4_signals.items():
-            if val is True:
-                has_organ_dysfunction = True
-                organ_evidence[key] = True
-                supporting.append(f"器官信号 {key}")
+        for key in ("s1", "s2", "s3", "s4"):
+            if key in s1_s4_signals:
+                val = s1_s4_signals[key]
+                organ_signals.append(val)
+                if val is True:
+                    organ_evidence[key] = True
+                    supporting.append(f"器官信号 {key}")
+    # 直接调用未给 s3/s4 时由 MAP/升压药补 S3/S4（与 bundle_engine 同义）
+    if not s1_s4_signals or "s3" not in s1_s4_signals:
+        organ_signals.append(map_low)
+        if map_low is True:
+            organ_evidence["s3"] = True
+    if not s1_s4_signals or "s4" not in s1_s4_signals:
+        organ_signals.append(vasopressor)
+        if vasopressor is True:
+            organ_evidence["s4"] = True
 
-    # SOFA-2 当前 >= 2
-    if sofa2_score is not None and sofa2_score >= 2:
-        has_organ_dysfunction = True
-        organ_evidence["sofa2_current_ge2"] = True
-        supporting.append(f"SOFA-2 当前评分 {sofa2_score} >= 2")
-
-    # 部分评分下限
+    sofa2_organ = None
+    if sofa2_score is not None:
+        sofa2_organ = sofa2_score >= 2
+        if sofa2_organ:
+            organ_evidence["sofa2_current_ge2"] = True
+            supporting.append(f"SOFA-2 当前评分 {sofa2_score} >= 2")
     if sofa2_status == "partial":
         valid_scores = [v for v in sofa2_components.values() if v is not None]
         lower_bound = sum(valid_scores) if valid_scores else 0
         if lower_bound >= 2:
-            has_organ_dysfunction = True
+            sofa2_organ = True
             organ_evidence["sofa2_partial_lower_bound_ge2"] = True
             supporting.append(f"SOFA-2 部分评分下限 {lower_bound} >= 2")
         missing.append(f"SOFA-2 部分评分 ({len(valid_scores)}/6 系统有值)")
+    if sofa2_organ is not None:
+        organ_signals.append(sofa2_organ)
 
-    if not has_organ_dysfunction:
-        missing.append("未检测到器官功能异常信号")
+    organ = _tri_any(organ_signals)
+    has_organ_dysfunction = organ is True
+    if organ is not True:
+        missing.append("未检测到器官功能障碍信号" if organ is False
+                       else "器官功能障碍证据未知")
 
-    # ---- 休克信号: 区分 confirmed 和 review ----
-    # confirmed_shock_signal: 电子确认依据 (升压药active/乳酸高/MAP低/明确休克诊断)
-    # review_shock_signal: 包含 confirmed + 升压药unknown (需人工复核)
+    # ---- 休克信号: 升压药，或乳酸≥2 且 MAP≤65 ----
+    shock = shock_signal(vasopressor, lactate_high, map_low)
     shock_evidence = {}
-
-    confirmed_shock_signal = False
-    review_shock_signal = False
-
-    if vasopressor_status == "active":
-        confirmed_shock_signal = True
+    if vasopressor is True:
         shock_evidence["vasopressor_active"] = True
-        supporting.append("评估时点有升压药使用 (active)")
-
-    if lactate_gt_2:
-        confirmed_shock_signal = True
-        shock_evidence["lactate_gt_2"] = True
-
-    if map_below_65:
-        confirmed_shock_signal = True
-        shock_evidence["map_below_65"] = True
-
-    if has_septic_shock_diagnosis:
-        confirmed_shock_signal = True
-        shock_evidence["explicit_septic_shock_diagnosis"] = True
-
-    # review 包含 confirmed + unknown 升压药
-    review_shock_signal = confirmed_shock_signal or (vasopressor_status == "unknown")
-
-    if review_shock_signal:
-        shock_evidence["review_signal"] = True
-        if not confirmed_shock_signal:
-            shock_evidence["vasopressor_unknown_review"] = True
-            supporting.append("升压药状态未知，作为复核信号")
+    if lactate_high is True:
+        shock_evidence["lactate_ge_2"] = True
+    if map_low is True:
+        shock_evidence["map_le_65"] = True
+    if shock is True:
+        shock_evidence["shock_signal"] = True
+        supporting.append("休克信号成立（升压药，或乳酸≥2 且 MAP≤65）")
+    elif shock is None:
+        shock_evidence["shock_signal_unknown"] = True
+        missing.append("休克信号未知（升压药/乳酸/MAP 证据不全）")
     else:
-        missing.append("未检测到休克信号")
+        missing.append("无休克信号（未用升压药，且非乳酸≥2+MAP≤65）")
 
-    # ---- 调用分类函数 ----
-    # review_shock_signal 决定是否进入候选池
-    # confirmed_shock_signal 决定是否可电子确认
-    has_shock_signal = review_shock_signal
-    candidate_status, candidate_pathways = classify_candidate(
-        has_diagnosis=has_diagnosis,
-        has_infection=has_infection is True,
-        has_vasopressor=has_vasopressor_wide,
-        lactate_gt_2=lactate_gt_2 is True,
-        has_organ_dysfunction=has_organ_dysfunction,
-        has_shock_signal=has_shock_signal,
-        evidence_complete=len(missing) == 0,
-        has_conflicting_evidence=len(conflicting) > 0,
-        has_septic_shock_diagnosis=has_septic_shock_diagnosis,
-        has_sepsis_only_diagnosis=has_sepsis_only_diagnosis,
+    # 复核信号: 任一休克方向证据（单腿阳性/升压药未知/器官+感染）
+    has_review_signal = bool(
+        vasopressor is None
+        or lactate_high is True
+        or map_low is True
+        or (organ is True and has_infection is True)
     )
 
-    # SOFA-2 补充通道
-    if (candidate_status == "not_candidate"
-        and sofa2_score is not None and sofa2_score >= 2
-        and has_infection is True):
-        candidate_status = "pending_review"
-        candidate_pathways.append("sofa2_supplement")
+    candidate_status, reason_code = classify_candidate(
+        diagnosis_tier=tier,
+        diagnosis_conflict=conflict,
+        shock=shock,
+        organ=organ,
+        infection=has_infection,
+        i1=i1,
+        has_review_signal=has_review_signal,
+    )
+
+    # ---- 通道标签（证据标签，不再决定分级; 非候选不挂通道） ----
+    pathways = []
+    if candidate_status != "not_candidate":
+        if has_diagnosis:
+            pathways.append("diagnosis")
+        if has_infection is True and vasopressor is True and lactate_high is True:
+            pathways.append("strong_shock")
+        if has_infection is True and organ is True and shock is True:
+            pathways.append("composite")
+    if sofa2_organ is True and candidate_status == "pending_review":
+        pathways.append("sofa2_supplement")
         reasons.append("SOFA-2 补充发现")
-
-    # 生成通道原因
-    for pathway in candidate_pathways:
-        if pathway not in ("pending_incomplete",):
+    if candidate_status == "pending_review" and not pathways:
+        pathways.append("pending_incomplete")
+    elif candidate_status == "pending_review" and reason_code == "INSUFFICIENT_EVIDENCE":
+        pathways.append("pending_incomplete")
+    for pathway in pathways:
+        if pathway != "pending_incomplete":
             reasons.append(f"通道: {pathway}")
+    if reason_code:
+        reasons.append(f"判定原因: {reason_code}")
 
-    # ---- 临床确认状态 ----
-    # 基线信息 (从 sofa2_result 获取或标记未知)
+    # ---- 临床确认状态（更细规则: 基线/容量/SOFA 完整性） ----
     baseline_sofa2 = None
     baseline_known = False
     delta_sofa2 = None
     baseline_status = "unknown"
     assumption_applied = False
-
     if sofa2_result:
-        meta = sofa2_result.get("meta", {})
-        # 如果有基线信息 (由 build_clinical_layer 补充)
         baseline_sofa2 = sofa2_result.get("baseline_sofa2")
         if baseline_sofa2 is not None:
             baseline_known = True
             baseline_status = "measured"
             if sofa2_score is not None:
                 delta_sofa2 = sofa2_score - baseline_sofa2
-
-    # 部分评分时标记假设
     if sofa2_status == "partial" and not baseline_known:
         assumption_applied = True
-        baseline_status = "unknown"
 
     clinical_confirmation = determine_clinical_confirmation(
         candidate_status=candidate_status,
-        has_acute_organ_dysfunction=has_organ_dysfunction,
+        has_acute_organ_dysfunction=organ,
         baseline_known=baseline_known,
         delta_sofa2=delta_sofa2,
         sofa2_result_status=sofa2_status,
         volume_assessed=has_fluid_resuscitation,
-        lactate_gt_2=lactate_gt_2,
-        map_below_65_observed=map_below_65,
-        vasopressor_active=has_vasopressor_wide,
+        lactate_gt_2=lactate_high,
+        map_below_65_observed=map_low,
+        vasopressor_active=vasopressor is True,
+        shock=shock,
     )
 
     return {
         "is_septic_shock_candidate": candidate_status != "not_candidate",
         "candidate_status": candidate_status,
-        "candidate_pathways": candidate_pathways,
+        "candidate_pathways": pathways,
         "candidate_reasons": reasons,
+        "reason_code": reason_code,
+        "diagnosis_entry": entry,
+        "diagnosis_tier": tier,
+        "diagnosis_conflict": conflict,
+        "shock_signal": shock,
+        "confirmed_shock_signal": shock is True,
+        "review_shock_signal": shock is True or vasopressor is None,
         "supporting_evidence": supporting,
         "missing_evidence": missing,
         "conflicting_evidence": conflicting,
         "infection_evidence": {
             "has_infection": has_infection,
-            "i1": infection_evidence.get("i1"),
-            "i2": infection_evidence.get("i2"),
-            "i3": infection_evidence.get("i3"),
+            "i1": i1, "i2": i2, "i3": i3,
             "diagnosis_details": diagnosis_details,
         },
+        "has_infection": has_infection,
+        "i1": i1,
         "organ_dysfunction_evidence": organ_evidence,
+        "has_organ_dysfunction": organ,
         "shock_evidence": shock_evidence,
-        "confirmed_shock_signal": confirmed_shock_signal,
-        "review_shock_signal": review_shock_signal,
         "clinical_confirmation_status": clinical_confirmation,
         "sofa2_current": sofa2_score,
         "sofa2_baseline": baseline_sofa2,
@@ -418,8 +405,11 @@ def extract_candidate(
         "has_advanced_support": has_advanced_support,
         "lactate_value": lactate_value,
         "lactate_status": lactate_status,
+        "lactate_high": lactate_high,
         "map_value": map_value,
-        "has_vasopressor": has_vasopressor_wide,
+        "map_low": map_low,
+        "has_vasopressor": vasopressor is True,
+        "vasopressor": vasopressor,
         "vasopressor_status": vasopressor_status,
         "has_septic_shock_diagnosis": has_septic_shock_diagnosis,
         "has_sepsis_only_diagnosis": has_sepsis_only_diagnosis,
@@ -432,27 +422,17 @@ def compute_candidate_statistics(candidates: List[dict]) -> dict:
     """
     从候选列表计算统计数据。
 
-    定义:
-        evaluated = 所有被评估的事件
-        raw_candidate_count = status != "not_candidate"
-        not_candidate_count = status == "not_candidate"
-        final_candidate_count = raw candidates - excluded candidates
-
     不变量:
-        evaluated = raw_candidates + not_candidates
+        evaluated = raw_candidates + not_candidates + unknown_status
         raw_candidates = high_probability + probable + pending_review
         final_candidates = raw_candidates - excluded_candidates
-
-    Returns:
-        统计数据字典
     """
     evaluated = len(candidates)
     high_prob = sum(1 for c in candidates if c.get("candidate_status") == "high_probability")
     probable = sum(1 for c in candidates if c.get("candidate_status") == "probable")
     pending = sum(1 for c in candidates if c.get("candidate_status") == "pending_review")
     not_candidate = sum(1 for c in candidates if c.get("candidate_status") == "not_candidate")
-    # 状态缺失/未知单列，不得默认 not_candidate 也不得让统计崩溃；
-    # 严格分项据此计 dataMissing/notEvaluable 并抑制完成率。
+    # 状态缺失/未知单列，不得默认 not_candidate
     unknown_status = evaluated - high_prob - probable - pending - not_candidate
     excluded = sum(1 for c in candidates
                    if c.get("excluded") is True
@@ -463,14 +443,11 @@ def compute_candidate_statistics(candidates: List[dict]) -> dict:
     final_candidates = raw_candidates - excluded
 
     assert evaluated == raw_candidates + not_candidate + unknown_status
-    assert final_candidates >= 0, (
-        f"final_candidates({final_candidates}) < 0"
-    )
+    assert final_candidates >= 0
 
-    # 来源统计
     sources = {}
     for c in candidates:
-        for pathway in c.get("candidate_pathways", []):
+        for pathway in c.get("candidate_pathways", []) or []:
             sources[pathway] = sources.get(pathway, 0) + 1
 
     return {

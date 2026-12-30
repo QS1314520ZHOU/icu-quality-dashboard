@@ -21,12 +21,12 @@ from typing import Dict, List, Optional
 EXCLUSION_REASONS: Dict[str, Dict[str, str]] = {
     # Bundle 判定相关 (8个)
     "bundle_judgment": {
-        "not_septic_shock": "非脓毒性休克 (K1/K2未确认)",
+        "not_septic_shock": "无休克信号 (未用升压药，且非乳酸≥2+MAP≤65)",
         "no_infection_evidence": "无感染证据 (I1/I2/I3均未确认)",
         "a1_not_met": "A1未达标: 乳酸未测量",
         "b3_not_met": "B3未达标: 抗生素未在血培养后使用",
         "c3_fluid_insufficient": "C3未达标: 液体量不足",
-        "map_not_triggered": "MAP未触发 (<70mmHg)",
+        "map_not_triggered": "MAP未触发 (≤65mmHg才触发)",
         "lactate_not_triggered": "乳酸未触发 (<4mmol/L)",
         "finish_false": "Bundle未完成",
     },
@@ -136,7 +136,7 @@ def get_v3_reason_codes(v3_result: dict) -> List[str]:
     """
     reasons = []
 
-    # 检查脓毒性休克确认（口径跟随 bundle_rules.SHOCK_RULE）
+    # 检查休克信号（升压药，或乳酸≥2 且 MAP≤65）
     from config.bundle_rules import septic_shock_confirmed
     if not septic_shock_confirmed(v3_result):
         reasons.append("bundle_judgment.not_septic_shock")
@@ -162,7 +162,7 @@ def get_v3_reason_codes(v3_result: dict) -> List[str]:
     # 检查触发项
     if v3_result.get("c1") == False and v3_result.get("c2") == False:
         # C1 和 C2 都未触发
-        if v3_result.get("map_min") is not None and v3_result.get("map_min") >= 70:
+        if v3_result.get("map_min") is not None and v3_result.get("map_min") > 65:
             reasons.append("bundle_judgment.map_not_triggered")
         if v3_result.get("lactate_max") is not None and v3_result.get("lactate_max") < 4:
             reasons.append("bundle_judgment.lactate_not_triggered")

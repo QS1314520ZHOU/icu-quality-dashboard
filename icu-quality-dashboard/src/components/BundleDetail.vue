@@ -121,7 +121,7 @@
     <template v-if="showGates">
       <!-- K组 - 脓毒性休克确认 -->
       <div class="group-card">
-        <div class="card-title">🩺 脓毒性休克确认 (K1 AND K2)</div>
+        <div class="card-title">🩺 休克信号（升压药，或乳酸≥2 且 MAP≤65）</div>
         <div class="group-items">
           <div class="group-item">
             <span class="item-label">K1 血乳酸 ≥2 mmol/L</span>
@@ -137,7 +137,7 @@
           </div>
         </div>
         <div class="group-result">
-          <span class="result-label">→ 脓毒性休克确认</span>
+          <span class="result-label">→ 休克信号</span>
           <StatusBadge :value="data.is_septic_shock" />
         </div>
       </div>
@@ -189,7 +189,7 @@
             <span class="item-detail" v-else>未测量</span>
           </div>
           <div class="group-item">
-            <span class="item-label">S3 MAP &lt;70 mmHg</span>
+            <span class="item-label">S3 MAP ≤65 mmHg</span>
             <StatusBadge :value="data.s3" />
             <span class="item-detail" v-if="data.map != null">{{ data.map }} mmHg {{ data.map_time ? `@${data.map_time}` : '' }}</span>
             <span class="item-detail" v-else>未测量</span>
@@ -337,7 +337,7 @@
             <span class="item-detail" v-else>数据不完整</span>
           </div>
           <div class="group-item">
-            <span class="item-label">第三步 C1 MAP&lt;70 触发</span>
+            <span class="item-label">第三步 C1 MAP≤65 触发</span>
             <StatusBadge :value="data.c1" />
             <span class="item-detail" v-if="data.map != null">{{ data.map }} mmHg</span>
             <span class="item-detail" v-else>未测量</span>
@@ -430,8 +430,11 @@ const gateInfection = computed(() => tri([props.data.i1, props.data.i2, props.da
 const gateOrgan = computed(() => tri([props.data.s1, props.data.s2, props.data.s3, props.data.s4]))
 const gateShock = computed(() => {
   const d = props.data
-  if (d.k1 === true && d.k2 === true) return true
-  if (d.k1 === false || d.k2 === false) return false
+  // 休克信号 = 用升压药，或乳酸≥2 且 MAP≤65（不是 K1∧K2）
+  if (d.shock_signal === true || d.shock_signal === false) return d.shock_signal
+  if (d.k2 === true) return true
+  if (d.k1 === true && d.map != null && d.map <= 65) return true
+  if (d.k2 === false && (d.k1 === false || (d.map != null && d.map > 65))) return false
   return null
 })
 const gateCls = (v) => (v === true ? 'gb-ok' : v === false ? 'gb-fail' : 'gb-na')

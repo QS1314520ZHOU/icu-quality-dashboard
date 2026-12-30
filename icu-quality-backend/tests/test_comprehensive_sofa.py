@@ -393,7 +393,7 @@ class TestLactateBoundary:
     """乳酸边界值测试"""
 
     def test_lactate_1_9(self):
-        """乳酸=1.9 → 不满足>2"""
+        """乳酸=1.9 → 不满足≥2，但升压药单独即休克信号"""
         eval_time = _utc(2026, 1, 15, 12)
         obs = [
             {"code": "param_bg_Lac", "value_number": 1.9, "unit": "mmol/L", "observed_at": _utc(2026, 1, 15, 10)},
@@ -411,11 +411,13 @@ class TestLactateBoundary:
             lactate_value=1.9,
             map_value=60,
         )
-        assert clinical["layer4_shock"]["criteria"]["lactate_gt_2"] is False
-        assert clinical["layer4_shock"]["shock_status"] == "not_confirmed"
+        assert clinical["layer4_shock"]["criteria"]["lactate_ge_2"] is False
+        assert clinical["layer4_shock"]["criteria"]["shock_signal"] is True
+        # 容量未评估 → pending_review，不自动 confirmed
+        assert clinical["layer4_shock"]["shock_status"] == "pending_review"
 
     def test_lactate_2_0(self):
-        """乳酸=2.0 → borderline"""
+        """乳酸=2.0 → ≥2 成立（定版口径，不再 borderline）"""
         eval_time = _utc(2026, 1, 15, 12)
         obs = [
             {"code": "param_bg_Lac", "value_number": 2.0, "unit": "mmol/L", "observed_at": _utc(2026, 1, 15, 10)},
@@ -433,11 +435,12 @@ class TestLactateBoundary:
             lactate_value=2.0,
             map_value=60,
         )
-        assert clinical["layer4_shock"]["lactate_borderline"] is True
-        assert clinical["layer4_shock"]["shock_status"] == "borderline"
+        assert clinical["layer4_shock"]["lactate_borderline"] is False
+        assert clinical["layer4_shock"]["criteria"]["lactate_ge_2"] is True
+        assert clinical["layer4_shock"]["shock_status"] == "pending_review"
 
     def test_lactate_2_01(self):
-        """乳酸=2.01 → 满足>2"""
+        """乳酸=2.01 → 满足≥2"""
         eval_time = _utc(2026, 1, 15, 12)
         obs = [
             {"code": "param_bg_Lac", "value_number": 2.01, "unit": "mmol/L", "observed_at": _utc(2026, 1, 15, 10)},

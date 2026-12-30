@@ -14,6 +14,10 @@
 - ICU-05 行脏 dept_code、无严格分项（denominatorComplete 非 True
   或 strictDenominator 缺失）、无 ruleVersion 时抑制完成率，
   denominatorComplete=False 并明示 rateStatus/dataQualityIssues；
+- 分项须自洽: strictDenominator = formalCompleted + formalIncomplete
+  + unknownCompletion（未知完成进分母不进分子），且 rawDenominator
+  （若有）= strict + pendingReview + notEvaluable + dataMissing；
+  旧口径行（未知完成未进分母/分项缺失）不自洽 → 抑制，须重建预聚合；
 - 原始 numerator/denominator 保留区隔展示，不与正式分母混同；
 - 合法多科室汇总键为逗号拼接干净编码，逐 token 校验。
 """
@@ -55,6 +59,29 @@ def clean_dept_codes(values) -> list:
         seen.add(code)
         out.append(code)
     return out
+
+
+def _strict_breakdown_consistent(row: dict) -> bool:
+    """严格分项自洽: strict = 完成 + 未完成 + 未知完成（缺一即不自洽）。
+
+    rawDenominator 若存在还须 = strict + pending + notEvaluable
+    + dataMissing（四项齐全时才校验，缺项由 denominatorComplete 把关）。
+    """
+    strict = row.get("strictDenominator")
+    parts = [row.get(k) for k in
+             ("formalCompleted", "formalIncomplete", "unknownCompletion")]
+    if not isinstance(strict, (int, float)) or any(
+            not isinstance(v, (int, float)) for v in parts):
+        return False
+    if strict != sum(parts):
+        return False
+    raw = row.get("rawDenominator")
+    if raw is not None:
+        rest = [row.get(k) for k in
+                ("pendingReview", "notEvaluable", "dataMissing")]
+        if all(isinstance(v, (int, float)) for v in rest):
+            return raw == strict + sum(rest)
+    return True
 
 
 def defend_summary_row(row: dict) -> dict:
@@ -118,7 +145,8 @@ def defend_summary_row(row: dict) -> dict:
         elif not defended.get("ruleVersion"):
             suppress = True
             defended["denominatorComplete"] = False
-            rate_status = "incomplete_breakdown"
+            if rate_status != "data_quality_violation":
+                rate_status = "incomplete_breakdown"
             issues.append("无 ruleVersion，完成率不可追溯，抑制")
         elif defended.get("strictDenominator") == 0:
             suppress = True
@@ -126,6 +154,7 @@ def defend_summary_row(row: dict) -> dict:
         elif (
             defended.get("numerator") != defended.get("formalCompleted")
             or defended.get("denominator") != defended.get("strictDenominator")
+            or not _strict_breakdown_consistent(defended)
             or defended.get("formalRate") is None
             or (
                 isinstance(value, (int, float))
@@ -138,10 +167,11 @@ def defend_summary_row(row: dict) -> dict:
             # 两套数字不一致时抑制完成率，禁止混用。
             suppress = True
             defended["denominatorComplete"] = False
-            rate_status = "incomplete_breakdown"
+            if rate_status != "data_quality_violation":
+                rate_status = "incomplete_breakdown"
             issues.append(
-                "numerator/denominator/value 与严格分项不一致"
-                "（疑旧口径含 pending_review），抑制完成率"
+                "numerator/denominator/value 与严格分项不一致或分项不自洽"
+                "（strict 须=完成+未完成+未知完成，疑旧口径），抑制完成率"
             )
         if suppress:
             defended["formalRate"] = None

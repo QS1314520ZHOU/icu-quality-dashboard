@@ -91,14 +91,13 @@ def _compute_icu05(dept_codes, start, end, hour):
     """ICU-05: Bundle完成率 (1h/3h/6h) — 使用 V2 双集合查询 + 高召回候选引擎
 
     严格口径（已定）：pending_review 不进正式分母、单独统计；
+    完成情况未知进分母不进分子（unknownCompletion 单列）；
     active 模式正式 num/den/val 即严格口径（见 Step 5b），
-    shadow 模式旧正式口径不变、严格分项仅透传对照。
+    shadow 模式正式口径为休克信号单腿对照、严格分项仅透传。
 
-    Shadow 模式关键规则:
-      - official 旧口径使用 SHOCK_RULE 确认（当前 s3）
-      - candidate_shadow_num/candidate_shadow_den 使用候选引擎结果
-      - 新候选不改变正式 num/den/val
-      - 新候选完成 Bundle 时能进入影子分子
+    候选判定（整套）：诊断入口分层 + 休克信号（升压药，或乳酸≥2
+    且 MAP≤65）+ 感染 I1/I2/I3 任一且 I1 硬门槛 + 器官障碍 +
+    诊断不冲突 → high_probability/probable 进正式分母。
 
     6h 规则:
       - 分母与 1h/3h 共享（shadow 模式旧确认口径）
@@ -133,8 +132,8 @@ def _compute_icu05(dept_codes, start, end, hour):
     # Step 2: 候选统计
     cand_summary = compute_candidate_statistics(all_den_candidates)
 
-    # Step 3: Shadow 模式 — 正式分母使用 SHOCK_RULE 确认口径
-    # （bundle_rules.SHOCK_RULE，当前 "s3"）
+    # Step 3: 休克信号单腿对照池（shadow 正式口径/漏斗诊断用，
+    # 不等于进分母：还须诊断入口/感染 I1/器官/不冲突）
     # #fix: .get(key, {}) returns None when key exists with None value
     from config.bundle_rules import septic_shock_confirmed
     official_den_patients = [
@@ -168,9 +167,9 @@ def _compute_icu05(dept_codes, start, end, hour):
     # Step 5: 应用人工排除
     ex = apply_exclusions(f"ICU-05-{hour}", dept_codes, period, qualified_num, qualified_den)
 
-    # Step 5b: 严格口径正式分母（已定临床决策）：pending_review 不进
-    # 正式分母、单独统计；分项为人工排除后口径。判定认候选/Bundle
-    # 引擎，本处只做口径分项（scoring/strict_denominator.py 唯一实现）。
+    # Step 5b: 严格口径正式分母：pending_review 不进分母单独统计；
+    # 完成情况未知进分母不进分子。分项为人工排除后口径，判定认
+    # 候选/Bundle 引擎，本处只做分项（strict_denominator 唯一实现）。
     from scoring.strict_denominator import compute_strict_denominator
     from config.candidate_rules import CANDIDATE_RULE_VERSION
     excluded_keys = _get_excluded_keys(f"ICU-05-{hour}", dept_codes, period)
@@ -204,8 +203,8 @@ def _compute_icu05(dept_codes, start, end, hour):
         den = len(ex["den_items"])
         val = round(num / den * 100, 1) if den > 0 else None
     else:
-        # active: 正式指标即严格口径。旧字段 num/den/val 含义变更：
-        # den=严格分母（不含 pending_review），num=正式完成，
+        # active: 正式指标即严格口径。num=正式完成，den=严格分母
+        # （完成+未完成+未知完成，不含 pending_review），
         # val=正式完成率（分母 0 或分项不全时 None，不返回 0.0）。
         num = strict["formalCompleted"]
         den = strict["strictDenominator"]
@@ -258,7 +257,7 @@ def _compute_icu05(dept_codes, start, end, hour):
     shadow_den_exclusion_keys = {p.get("exclusion_key") for p in shadow_den_patients if p.get("exclusion_key")}
 
     # Shadow 分子: 影子分母中完成 Bundle 的患者
-    # 合并: 旧口径分子(h1_patients) + 新候选影子分子(shadow_h1_patients)
+    # 合并: 休克信号分子(h1_patients) + 候选影子分子(shadow_h1_patients)
     # 去重: 用 exclusion_key 防止同一患者重复计入
     official_h1_in_shadow = [
         p for p in d.get("h1_patients", [])

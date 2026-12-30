@@ -178,7 +178,7 @@ def test_vasopressor_no_shock():
 # ============================================================
 
 def test_lactate_borderline():
-    """乳酸 = 2.0 → lactate_borderline = True, shock_status = borderline"""
+    """乳酸 = 2.0 → ≥2 成立（定版口径），休克信号成立、容量未知待复核"""
     eval_time = _utc(2026, 1, 15, 12)
 
     observations = [
@@ -199,11 +199,11 @@ def test_lactate_borderline():
         lactate_value=2.0,
         map_value=60,
     )
-    assert clinical["layer4_shock"]["lactate_borderline"] is True, \
-        "Lactate=2.0 should be marked as borderline"
-    assert clinical["layer4_shock"]["shock_status"] == "borderline", \
-        f"Expected borderline, got {clinical['layer4_shock']['shock_status']}"
-    assert clinical["layer4_shock"]["criteria"]["lactate_gt_2"] is False
+    assert clinical["layer4_shock"]["lactate_borderline"] is False
+    assert clinical["layer4_shock"]["criteria"]["lactate_ge_2"] is True
+    assert clinical["layer4_shock"]["criteria"]["shock_signal"] is True
+    assert clinical["layer4_shock"]["shock_status"] == "pending_review", \
+        f"Expected pending_review (volume unknown), got {clinical['layer4_shock']['shock_status']}"
 
 
 # ============================================================
@@ -330,12 +330,13 @@ def test_s4_k2_separation():
     # S4 辅助信号 = True (有升压药)
     assert clinical["layer2_organ_dysfunction"]["s4_signal"] is True
 
-    # 但 shock_status = not_confirmed (乳酸<2)
-    assert clinical["layer4_shock"]["shock_status"] == "not_confirmed"
+    # 升压药单独即休克信号（不是升压药+乳酸两者都要）；
+    # 容量未评估 → pending_review，不自动 confirmed
+    assert clinical["layer4_shock"]["criteria"]["shock_signal"] is True
+    assert clinical["layer4_shock"]["shock_status"] == "pending_review"
 
-    # clinical_layer 中的 criteria 明确区分了 vasopressor_required 和 lactate_gt_2
     assert clinical["layer4_shock"]["criteria"]["vasopressor_required"] is True
-    assert clinical["layer4_shock"]["criteria"]["lactate_gt_2"] is False
+    assert clinical["layer4_shock"]["criteria"]["lactate_ge_2"] is False
 
 
 # ============================================================

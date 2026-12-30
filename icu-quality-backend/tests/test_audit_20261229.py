@@ -62,7 +62,8 @@ def test_defense_suppresses_headline_mismatch_with_strict():
         "indicator": "ICU-05-1h", "numerator": 8, "denominator": 10,
         "value": 80.0, "data_available": True, "dept_code": "all",
         "denominatorComplete": True, "strictDenominator": 5,
-        "formalCompleted": 3, "formalRate": 60.0, "ruleVersion": "v3",
+        "formalCompleted": 3, "formalIncomplete": 1, "unknownCompletion": 1,
+        "formalRate": 60.0, "ruleVersion": "v3",
     }
     out = defend_summary_row(row)
     assert out["value"] is None

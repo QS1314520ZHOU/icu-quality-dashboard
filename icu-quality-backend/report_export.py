@@ -77,9 +77,10 @@ def compute_report_values(period: str, icu_unit: str = "all") -> dict:
     vals["2"], vals["3"] = _num("ICU-01"), _den("ICU-01")
     vals["5"], vals["6"] = _num("ICU-02"), _den("ICU-02")
     vals["8"] = _num("ICU-03")
-    # ICU-05 上报计数只认严格分项齐全的行：分项不全（pending 未
-    # 复核/完成状态未知/历史行）时留空人工填报，禁止把含 pending
-    # 的旧 numerator/denominator 或未定完成数当上报值。
+    # ICU-05 上报计数只认严格分项齐全的行：分项不全（历史行/分项
+    # 不自洽）时留空人工填报，禁止把含 pending 的旧
+    # numerator/denominator 当上报值。完成情况未知进分母不进分子，
+    # 已含在 strictDenominator 内，上报分母不再另加 unknownCompletion。
     def _icu05_num(code):
         r = by.get(code) or {}
         if r.get("denominatorComplete") is not True:
@@ -91,8 +92,7 @@ def compute_report_values(period: str, icu_unit: str = "all") -> dict:
         _icu05_num("ICU-05-6h"))
     _r1h = by.get("ICU-05-1h") or {}
     vals["18"] = (
-        (_r1h.get("strictDenominator") or 0)
-        + (_r1h.get("unknownCompletion") or 0)
+        _r1h.get("strictDenominator")
         if _r1h.get("denominatorComplete") is True
         and _r1h.get("strictDenominator") is not None else None)
     vals["20"], vals["21"] = _num("ICU-06"), _den("ICU-06")

@@ -384,37 +384,46 @@ def build_clinical_layer(
         "gate_mode": SOFA_GATE_MODE,
     }
 
-    # ---- Layer 4: 脓毒性休克判定 ----
-    # 修复: MAP恢复不绕过容量判断; has_fluid=False不自动confirmed
+    # ---- Layer 4: 休克信号判定（与候选判定同一口径） ----
+    # 休克信号 = 用升压药，或乳酸≥2 且 MAP≤65；临床确认另须容量已评估。
     shock_criteria = {
         "sepsis_confirmed": is_sepsis,
         "sepsis_basis": sepsis_basis,
-        "map_below_65_observed": None,  # 修复: 单次MAP不等于持续低血压
+        "map_le_65_observed": None,
+        "map_below_65_observed": None,  # 旧字段名兼容，语义 MAP≤65
         "vasopressor_required": None,
         "vasopressor_active_at_eval": None,
-        "lactate_gt_2": None,
-        "lactate_borderline": None,
+        "lactate_ge_2": None,
+        "lactate_gt_2": None,  # 旧字段名兼容，语义乳酸≥2
+        "lactate_borderline": False,
+        "shock_signal": None,
         "volume_assessed": has_fluid_resuscitation,
         "volume_adequate": None,
     }
 
-    # 乳酸判定 (严格 >2, 不是 ≥2)
+    # 乳酸判定 (≥2，恰好 2.0 也算高乳酸，不再 borderline)
     lactate_borderline = False
+    lactate_high = None
     if lactate_value is not None:
-        if lactate_value == 2.0:
-            lactate_borderline = True
-            shock_criteria["lactate_gt_2"] = False
-            shock_criteria["lactate_borderline"] = True
-        else:
-            shock_criteria["lactate_gt_2"] = lactate_value > 2
-            shock_criteria["lactate_borderline"] = False
+        lactate_high = lactate_value >= 2
+        shock_criteria["lactate_ge_2"] = lactate_high
+        shock_criteria["lactate_gt_2"] = lactate_high
+        shock_criteria["lactate_borderline"] = False
 
-    # MAP 观测 (修复: 不是"持续"低血压，是"观测到"低于65)
+    # MAP 观测 (≤65 为低血压)
     map_recovered = False
+    map_low = None
     if map_value is not None:
-        shock_criteria["map_below_65_observed"] = map_value < 65
-        if map_value >= 65 and has_vasopressor_wide:
+        map_low = map_value <= 65
+        shock_criteria["map_le_65_observed"] = map_low
+        shock_criteria["map_below_65_observed"] = map_low
+        if map_value > 65 and has_vasopressor_wide:
             map_recovered = True
+
+    from config.candidate_rules import shock_signal as _shock_signal
+    shock_sig = _shock_signal(
+        True if has_vasopressor_wide else False, lactate_high, map_low)
+    shock_criteria["shock_signal"] = shock_sig
 
     # 升压药需求
     shock_criteria["vasopressor_required"] = has_vasopressor_wide
@@ -440,8 +449,7 @@ def build_clinical_layer(
         "vaso_name": vaso_name,
     }
 
-    # ---- Layer 5: Bundle 完成 ----
-    # 6h: 如果规则待确认，显示 status=rule_pending
+    # ---- Layer 5: Bundle 完成（6h 已实现，db 层回填各窗口结果） ----
     layer5 = {
         "1h": None,
         "3h": None,
@@ -459,10 +467,11 @@ def build_clinical_layer(
         sofa2_result=sofa2,
         classic_sofa_result=classic,
         has_fluid_resuscitation=has_fluid_resuscitation,
+        # S1/S2 原始值（氧合/GCS）不在本层，器官障碍由 SOFA-2≥2 承担；
+        # SOFA 分项≥1 阈值（氧合<400/GCS<15/MAP<70）不是 S1-S3 门控阈值，
+        # 不得冒充。s3 由 MAP≤65 直判，s4 为升压药。
         s1_s4_signals={
-            "s1": _organ_signal_bool(sofa2_components, "respiratory"),
-            "s2": _organ_signal_bool(classic.get("components", {}), "central_nervous_system"),
-            "s3": _organ_signal_bool(classic.get("components", {}), "cardiovascular"),
+            "s3": (None if map_value is None else map_value <= 65),
             "s4": has_vasopressor_wide,
         },
     )
@@ -503,60 +512,30 @@ def _determine_shock_status(
     has_fluid: Optional[bool],
 ) -> str:
     """
-    综合判定脓毒性休克状态。
-    返回: "confirmed" | "not_confirmed" | "pending_review" | "borderline" | "insufficient_data"
+    临床休克确认状态（独立于候选分级）。
+    返回: "confirmed" | "not_confirmed" | "pending_review" | "insufficient_data"
 
-    脓毒性休克 = 脓毒症 + (持续需要升压药维持MAP ≥65) + 乳酸>2mmol/L
-    容量状态不明时返回 pending_review，不得自动 confirmed。
+    休克信号与候选判定同一口径: 用升压药，或乳酸≥2 且 MAP≤65
+    （不是升压药与乳酸两者都要）。confirmed 另须脓毒症成立且
+    容量已评估（quality 更细规则保留）。
     """
-    # 脓毒症未确认 → 不可能是脓毒性休克
     if is_sepsis is False:
         return "not_confirmed"
     if is_sepsis is None:
         return "insufficient_data"
 
-    # 脓毒症已确认，检查休克条件
-    # 需要: 升压药 + 乳酸>2
-    if not has_vasopressor:
+    from config.candidate_rules import shock_signal as _shock_signal
+    lactate_high = None if lactate_value is None else lactate_value >= 2
+    map_low = None if map_value is None else map_value <= 65
+    shock = _shock_signal(
+        True if has_vasopressor else False, lactate_high, map_low)
+    if shock is False:
         return "not_confirmed"
-
-    # 乳酸边界值
-    if lactate_borderline:
-        return "borderline"
-
-    # 乳酸缺失
-    if lactate_value is None:
-        if has_vasopressor:
-            return "pending_review"  # 有升压药但乳酸缺失
-        return "insufficient_data"
-
-    # 乳酸 ≤ 2
-    if lactate_value <= 2:
-        return "not_confirmed"
-
-    # 乳酸 > 2 + 升压药
-    # 检查 MAP 状态
-    if map_recovered:
-        # MAP 已恢复但仍依赖升压药
-        # 升压药依赖本身就是休克证据，但容量状态必须已评估才能 confirmed
-        if has_fluid is True:
-            return "confirmed"
-        # 容量未知或明确不满足 → pending_review (候选但不自动确认)
+    if shock is None:
         return "pending_review"
-
-    if map_value is not None and map_value >= 65 and not map_recovered:
-        # MAP 正常且无升压药依赖 → 不确定
+    # 休克信号成立: 容量未评估/不满足不得自动 confirmed
+    if has_fluid is not True:
         return "pending_review"
-
-    # 液体复苏状态
-    if has_fluid is None:
-        return "pending_review"  # 液体复苏状态未知，不得自动confirmed
-
-    if has_fluid is False:
-        # 明确不满足容量复苏 → pending_review (候选但不自动确认)
-        return "pending_review"
-
-    # 满足所有条件: 升压药 + 乳酸>2 + MAP低 + 容量已评估
     return "confirmed"
 
 

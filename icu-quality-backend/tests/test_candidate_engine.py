@@ -47,7 +47,7 @@ class TestCandidateEnginePathways:
 
     # ---- 通道 B: 强休克信号 ----
     def test_channel_b_vasopressor_plus_lactate(self):
-        """通道B: 感染 + 升压药 + 乳酸 > 2"""
+        """通道B: 感染 + 升压药 + 乳酸 ≥ 2（无诊断入口只待复核）"""
         result = extract_candidate(
             diagnosis_text="",
             infection_evidence={"has_infection": True},
@@ -187,7 +187,7 @@ class TestConfigConstants:
         assert LACTATE_STRICT_GT == 2.0
 
     def test_rule_version(self):
-        assert CANDIDATE_RULE_VERSION == "1.1.0"
+        assert CANDIDATE_RULE_VERSION == "2.0.0"
 
 
 class TestGCSAdapter:
@@ -271,7 +271,7 @@ class TestSepsisVsSepticShockKeywords:
         assert result["is_septic_shock_candidate"] is True
 
     def test_sepsis_with_lactate_is_candidate(self):
-        """脓毒症诊断 + 乳酸 > 2 → 候选"""
+        """脓毒症诊断 + 乳酸 ≥2 单腿 → 待复核候选（休克信号未齐）"""
         result = extract_candidate(
             diagnosis_text="脓毒症",
             infection_evidence={"has_infection": True},
@@ -280,7 +280,7 @@ class TestSepsisVsSepticShockKeywords:
         assert result["is_septic_shock_candidate"] is True
 
     def test_sepsis_with_low_map_is_candidate(self):
-        """脓毒症诊断 + MAP < 65 → 候选"""
+        """脓毒症诊断 + MAP ≤65 单腿 → 待复核候选（休克信号未齐）"""
         result = extract_candidate(
             diagnosis_text="脓毒症",
             infection_evidence={"has_infection": True},
@@ -311,9 +311,10 @@ class TestLactateTriState:
         assert result["lactate_status"] == "measured_not_met"
 
     def test_lactate_borderline(self):
-        """乳酸 == 2.0 → borderline"""
+        """乳酸 == 2.0 → ≥2 成立（定版口径，不再 borderline）"""
         result = extract_candidate(lactate_value=2.0)
-        assert result["lactate_status"] == "borderline"
+        assert result["lactate_status"] == "met"
+        assert result["lactate_high"] is True
 
     def test_lactate_missing(self):
         """乳酸缺失 → None / missing"""

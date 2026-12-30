@@ -1,7 +1,8 @@
 """ICU-05 严格口径正式分母测试（TEST 合成数据，不连真实库）。
 
 定版口径：pending_review 不进正式分母、单独统计、不混入完成率；
-正式分母只含已确认纳入（high_probability/probable）且完成状态可判定者；
+正式分母含已确认纳入（high_probability/probable）全部病例，
+完成情况未知进分母不进分子（unknownCompletion 单列）；
 分母为 0 或分项不全时完成率 None（不可评估/抑制），不返回 0.0。
 """
 import os
@@ -71,18 +72,23 @@ def test_empty_pool():
     assert r["evaluatedCount"] == 0
 
 
-def test_unknown_completion_not_evaluable_and_suppresses_rate():
+def test_unknown_completion_in_denominator_not_numerator():
+    # 文献口径：分母=感染性休克总数，分子=全部完成；
+    # 完成情况未知进分母不进分子，单列 unknownCompletion
     r = compute_strict_denominator([
         _pat("high_probability", True),
-        _pat("probable", None),  # 完成状态未知：不进分母、不按未完成
+        _pat("probable", None),
     ])
-    assert r["strictDenominator"] == 1
+    assert r["strictDenominator"] == 2
+    assert r["formalCompleted"] == 1
     assert r["formalIncomplete"] == 0
     assert r["unknownCompletion"] == 1
-    assert r["notEvaluable"] == 1
-    assert r["denominatorComplete"] is False
-    assert r["formalRate"] is None
-    assert r["rateStatus"] == "incomplete_breakdown"
+    assert r["strictDenominator"] == (
+        r["formalCompleted"] + r["formalIncomplete"] + r["unknownCompletion"])
+    assert r["notEvaluable"] == 0
+    assert r["denominatorComplete"] is True
+    assert r["formalRate"] == 50.0
+    assert r["rateStatus"] == "ok"
 
 
 def test_missing_and_unknown_status_separate():

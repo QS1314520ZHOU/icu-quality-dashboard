@@ -357,7 +357,7 @@ function buildSummary(row, opts = {}) {
   }
   return s;
 }
-// ICU-05 人群漏斗：候选池 → 休克确认(K1∧K2) → Bundle达标
+// ICU-05 人群漏斗：候选池 → 休克信号(升压药，或乳酸≥2且MAP≤65) → Bundle达标
 function buildFunnel(row, opts = {}) {
   if (!row.code || !String(row.code).startsWith('ICU-05')) return null;
   return {

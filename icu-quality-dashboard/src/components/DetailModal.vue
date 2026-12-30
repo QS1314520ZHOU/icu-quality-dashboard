@@ -25,7 +25,7 @@
         </div>
         <span class="fn-arrow">→</span>
         <div class="fn-node fn-warn" :class="{ clickable: funnel.shock != null }"
-             @click="setVerdictFilter('shock')" title="K1乳酸≥2 且 K2在用升压药">
+             @click="setVerdictFilter('shock')" title="休克信号：用升压药，或乳酸≥2 且 MAP≤65">
           <b>{{ funnel.shock ?? '—' }}</b><span>休克确认</span>
         </div>
         <span class="fn-arrow">→</span>
@@ -301,7 +301,7 @@ function matchVerdict(p) {
   if (!f) return true;
   const v3 = p.v3 || {};
   if (f === 'excluded') return !!p.excluded;
-  if (f === 'shock') return v3.k1 === true && v3.k2 === true;
+  if (f === 'shock') return v3.k2 === true || (v3.k1 === true && v3.map != null && v3.map <= 65);
   if (f === 'done') return v3.finish === true;
   if (f === 'failed') return v3.finish === false;
   if (f === 'uncertain') return v3.finish == null && (v3.t0 || v3.reason);

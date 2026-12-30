@@ -1,7 +1,7 @@
 # ICU-05 脓毒症休克 Bundle 完成率 — 指标计算说明
 
 > 版本: v3 (active 模式)
-> 更新日期: 2026-12-29（严格分母口径同步）
+> 更新日期: 2026-12-30（进分母整套判定与 sepsis 定版对齐）
 > 对应代码: `scoring/bundle_engine.py`, `db.py:judge_bundle_v3_for_patient()`, `config/indicator_windows.py`
 
 ---
@@ -13,7 +13,7 @@
 | 指标编号 | ICU-05 |
 | 指标名称 | 脓毒症休克 1h/3h/6h Bundle 完成率 |
 | 定义 | 符合脓毒症休克定义的 ICU 患者中，在规定时间内完成 Bundle 三步的比例 |
-| **分母** | 正式分母为严格口径：已确认纳入（`high_probability`/`probable`）且 Bundle 完成状态可判定者；`pending_review` 不进正式分母、单独统计、不混入完成率。唯一口径见 `ICU05_STRICT_DENOMINATOR.md` |
+| **分母** | 正式分母为严格口径：已确认纳入（`high_probability`/`probable`）全部病例，完成情况未知进分母不进分子；`pending_review` 不进正式分母、单独统计。唯一口径见 `ICU05_STRICT_DENOMINATOR.md` |
 | **分子** | 正式分母中 Bundle 1h/3h/6h 各自完成（finish=True）的患者人次（`formalCompleted`） |
 | 计算公式 | 分子 / 分母 × 100% |
 | 数据源 | SmartCare MongoDB (`bedside`, `bGATemp`, `drugExe`, `score`, `diseaseDiagnosis`) + DataCenter (`VI_ICU_ZYYZ`, `VI_ICU_EXAM_ITEM`) |
@@ -55,9 +55,15 @@ T0 的确定方式：
 
 ---
 
-## 三、分母判定 — 脓毒症休克确认
+## 三、分母判定 — 进分母整套判定（与 sepsis 定版一致）
 
-分母 = 满足 **器官障碍** AND **感染证据** AND **休克确认** 的患者。
+分母候选 = **诊断入口** AND **休克信号** AND **感染证据（I1 硬门槛）**
+AND **器官障碍** AND **诊断不冲突**，人工排除后进正式分母。
+
+诊断入口分层：明确休克诊断（脓毒性休克/感染性休克等）为高度可能
+入口；脓毒血症/脓毒症/败血症须叠加休克信号为较可能入口；部位感染
+（肺炎等）单独不够、只待复核；否定/待排/既往诊断不算入口；
+诊断冲突待复核不进分母。条款级判读见 `config/candidate_rules.py`。
 
 ### 3.1 器官障碍 (S1-S4 任一成立)
 
@@ -65,7 +71,7 @@ T0 的确定方式：
 |--------|------|--------|------|
 | **S1** | P/F ratio < 300 | bGATemp | `bedsides.code=param_bg_P/Fratio`, 取窗口内最低值 |
 | **S2** | GCS < 13 | score / bedside | 优先 `score(scoreType='gcsScore').total`; 兜底 `bedside(param_score_gcs_obs)` 编码解析 (E?V?M? → E+V+M) |
-| **S3** | MAP < 70 mmHg | bedside | `param_ibp_m`(有创) + `param_nibp_m`(无创), 取窗口内最低值 |
+| **S3** | MAP ≤ 65 mmHg | bedside | `param_ibp_m`(有创) + `param_nibp_m`(无创), 取窗口内最低值 |
 | **S4** | 存在升压药使用 | drugExe | T0-24h ~ T0+6h 内有升压药执行记录 (详见第四节) |
 
 **门控逻辑**: S1 OR S2 OR S3 OR S4 → `has_organ_dysfunction = True`
@@ -78,26 +84,30 @@ T0 的确定方式：
 | **I2** | T0~T0+6h 有抗感染药物执行 | drugExe | 抗生素关键词匹配 (头孢/培南/青霉/万古/左氧/莫西/甲硝唑/利奈等), 排除非抗生素药物 |
 | **I3** | T0 后有病原学送检 | DC:VI_ICU_ZYYZ | `orderName` 匹配: 血培养/痰培养/尿培养/细菌培养/真菌培养/分泌物培养等 |
 
-**门控逻辑**: I1 OR I2 OR I3 → `has_infection = True`  
-**注意**: 可通过 `INFECTION_GATE=off` 配置跳过感染证据门控
+**门控逻辑**: I1 OR I2 OR I3 → `has_infection = True`，且 I1 诊断感染
+依据为进正式分母硬门槛（只有 I2/I3 只待复核）。I1 为条款级判读：
+否定/既往不算，待排算感染线索但不算诊断入口。不可配置关闭。
 
-### 3.3 休克确认 (K1 AND K2)
+### 3.3 休克信号（升压药，或乳酸≥2 且 MAP≤65）
 
 | 判定项 | 条件 | 数据源 | 阈值 |
 |--------|------|--------|------|
 | **K1** | 血乳酸 ≥ 2 mmol/L | bGATemp | `bedsides.code=param_bg_Lac`, 取 T0-2h ~ T0+1h 内最近值 |
 | **K2** | 需要升压治疗 | drugExe | T0-24h ~ T0+6h 内有升压药执行 (同 S4) |
 
-**门控逻辑（现行）**: `SHOCK_RULE="s3"`（`config/bundle_rules.py`）——K2（升压药）或 [K1（乳酸≥2）且 map_min<70] → 确认休克（Sepsis-3 口径）。`or`/`and` 为旧 K1/K2 二值组合，兼容保留、非现行默认。
+**休克信号（定版）**: 用升压药（K2），或 [乳酸≥2（K1）且 MAP≤65]
+→ 休克信号成立。不是 K1 且 K2 两者都要；单纯乳酸升高或单纯 MAP 低
+都不算。升压药状态 unknown 作复核信号，不作电子确认。
 
 ### 3.4 分母汇总
 
 ```
-分母患者 = {
-  is_septic_shock == True
-  AND has_organ_dysfunction == True
-  AND has_infection == True
-}
+high_probability = 明确休克诊断入口 + 休克信号 + 感染(I1) + 器官障碍
+probable         = 脓毒症诊断入口 + 休克信号 + 感染(I1) + 器官障碍
+pending_review   = 诊断冲突 / 部位感染入口 / 关键证据未知（不进分母）
+not_candidate    = 无休克信号 / 无器官障碍 / 无休克方向信号
+正式分母 = (high_probability + probable) - 人工排除
+         = formalCompleted + formalIncomplete + unknownCompletion
 ```
 
 ---
@@ -272,7 +282,7 @@ drugExe.drugList[].name
 
 | 判定项 | 条件 | 说明 |
 |--------|------|------|
-| **C1** | MAP < 70 mmHg | 触发项: 是否需要液体复苏 |
+| **C1** | MAP ≤ 65 mmHg | 触发项: 是否需要液体复苏 |
 | **C2** | 乳酸 ≥ 4 mmol/L | 触发项: 是否需要液体复苏 |
 | **C3** | 液体量达标 | 1h: 有液体执行即可; 3h: ≥1500ml; 6h: ≥1500ml |
 
@@ -284,7 +294,7 @@ else:
     step3 = True (未触发视为达标)
 ```
 
-**重要**: C1/C2 是触发条件，只有当 MAP<70 或 乳酸≥4 时才要求液体达标。如果 C1 和 C2 都是 None（数据缺失），则 step3 = None（无法判定）。
+**重要**: C1/C2 是触发条件，只有当 MAP≤65 或 乳酸≥4 时才要求液体达标。如果 C1 和 C2 都是 None（数据缺失），则 step3 = None（无法判定）。
 
 ### 5.4 完成判定
 

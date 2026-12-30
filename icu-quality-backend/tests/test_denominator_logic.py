@@ -243,7 +243,7 @@ def test_lactate_2_0_boundary_in_denominator():
 # ============================================================
 
 class TestSepticShockConfirmedS3:
-    """K2(升压药) 或 [K1(乳酸≥2) 且 map_min<70]"""
+    """休克信号 = K2(升压药) 或 [K1(乳酸≥2) 且 MAP≤65]"""
 
     def _confirm(self, **kw):
         from config.bundle_rules import septic_shock_confirmed
@@ -255,7 +255,7 @@ class TestSepticShockConfirmedS3:
         assert self._confirm(k1=True, k2=True, map_min=80) is True
 
     def test_lactate_with_hypotension(self):
-        """未用药但乳酸≥2 且 MAP<70 → 确认"""
+        """未用药但乳酸≥2 且 MAP≤65 → 休克信号成立"""
         assert self._confirm(k1=True, k2=False, map_min=60) is True
 
     def test_lactate_without_hypotension_not_confirmed(self):
@@ -267,10 +267,12 @@ class TestSepticShockConfirmedS3:
         assert self._confirm(k1=True, k2=False, map_min=None) is False
         assert self._confirm(k1=True, k2=False) is False
 
-    def test_map_70_boundary(self):
-        """MAP=70 不算低血压（与 S3 的 <70 一致）"""
+    def test_map_65_boundary(self):
+        """MAP≤65 算低血压（与 S3/C1 同阈值），66 起不算"""
+        assert self._confirm(k1=True, k2=False, map_min=65) is True
+        assert self._confirm(k1=True, k2=False, map_min=65.1) is False
+        assert self._confirm(k1=True, k2=False, map_min=69.9) is False
         assert self._confirm(k1=True, k2=False, map_min=70) is False
-        assert self._confirm(k1=True, k2=False, map_min=69.9) is True
 
     def test_no_signals_not_confirmed(self):
         assert self._confirm(k1=False, k2=False, map_min=60) is False

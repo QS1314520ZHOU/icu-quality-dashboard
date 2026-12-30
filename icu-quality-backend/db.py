@@ -1115,7 +1115,8 @@ def _collect_icu_rule_candidates(dept_codes: list, start_dt, end_dt) -> list:
     对每个 ICU 入住患者：
       - T0 = icuAdmissionTime（必要时用 VI_ICU_ZYYZ 首条医嘱覆盖）
       - 诊断文本 = clinicalDiagnosis / admissionDiagnosis / diagnosisHistoryList
-      - 是否感染性休克由后续 judge_bundle_v3 + SHOCK_RULE / 候选引擎决定
+      - 是否进 ICU-05 分母由后续候选引擎整套判定决定（诊断入口分层+
+        休克信号+感染 I1 硬门槛+器官障碍+诊断不冲突）
     """
     from datetime import datetime as dt
     end_of_day = dt(end_dt.year, end_dt.month, end_dt.day, 23, 59, 59)
@@ -1212,7 +1213,7 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
 
     分母来源（默认，不依赖 diseaseDiagnosis 集合）:
       1. SmartCare patient ICU 入住（icuAdmissionTime + deptCode）
-         + 临床证据规则（SHOCK_RULE=s3 / 候选引擎）
+         + 候选引擎整套判定（诊断入口分层/休克信号/感染/器官）
       2. DataCenter VI_ICU_ZYBR（若 diagnose/admitTime 齐全，作补充种子）
 
     T0 锚点:
@@ -1450,7 +1451,7 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
             _v3_step = "post_judge"
             pat["v3"] = v3
             # 分母判定: 使用候选引擎 (高召回四通道)
-            # 休克确认: bundle_rules.SHOCK_RULE 口径 → _septic_shock_confirmed
+            # 休克信号: 升压药，或乳酸≥2 且 MAP≤65（不等于进分母）
             # 新口径: candidate_info 由 judge_bundle_v3_for_patient 唯一计算，此处直接复用
             cl = v3.get("clinical_layer") or {}
             # #fix: .get(key, {}) 在 key 存在且值为 None 时仍返回 None
@@ -1486,7 +1487,7 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
             _v3_step = "shock_status_new"
             pat["shock_status_new"] = shock_layer.get("shock_status")
             pat["sofa2_total"] = (cl.get("layer2_organ_dysfunction") or {}).get("sofa2_total")
-            # 旧口径分子: K1 AND K2 (正式分子)
+            # 休克信号成立者分子池（正式分子再按 high/probable 过滤）
             # #fix: .get(key, {}) returns None when key exists with None value
             # Use (d.get(key) or {}) to safely default to empty dict
             _v3_step = "bundles"
@@ -1504,7 +1505,7 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
                     result["h6_num"] += 1
                     result["h6_patients"].append(pat)
             # 影子分子: 候选引擎结果不为 not_candidate 的患者
-            # 新候选分子不受旧K1/K2过滤
+            # 候选分子不受休克信号单腿过滤（候选判定已含整套门控）
             is_shadow_candidate = pat.get("candidate_status", "not_candidate") != "not_candidate"
             if is_shadow_candidate:
                 if bundle_1h.get("finish") is True:
@@ -1542,7 +1543,7 @@ def get_bundle_data_v2(dept_codes: list, start_date: str, end_date: str) -> dict
     # 重新计算分母
     from config.candidate_rules import CANDIDATE_ENGINE_MODE
 
-    # 旧口径 → 现行 SHOCK_RULE 确认口径
+    # 休克信号成立计数（字段名 old_shock_count 兼容保留）
     # #fix: .get(key, {}) returns None when key exists with None value
     old_shock_count = sum(1 for p in result["den_patients"]
                           if _septic_shock_confirmed(p.get("v3")))
@@ -3541,6 +3542,8 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
                 'i1': result.get('i1'),
                 'i2': result.get('i2'),
                 'i3': result.get('i3'),
+                # 临床层候选判定须与主候选同一诊断入口，不能缺诊断文本
+                'diagnosis_text': diagnosis_text,
             },
             has_vasopressor_wide=has_vasopressor,
             lactate_value=lactate_initial,
@@ -3552,7 +3555,7 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         clinical_layer['layer5_bundle'] = {
             '1h': result.get('bundle_1h'),
             '3h': result.get('bundle_3h'),
-            '6h': None,
+            '6h': result.get('bundle_6h'),
         }
         result['clinical_layer'] = clinical_layer
 
@@ -3583,7 +3586,7 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         result['clinical_layer'] = None
         result['gate_comparison'] = {'mode': 'shadow', 'error': str(e)}
 
-    # ---- 候选引擎集成 (高召回四通道) ----
+    # ---- 候选引擎集成 (进分母整套判定，唯一 candidate_status 来源) ----
     try:
         from scoring.candidate_engine import extract_candidate
         cl = result.get('clinical_layer') or {}
@@ -3606,16 +3609,30 @@ def judge_bundle_v3_for_patient(sc_pid: str, dc_pid: str, mrn: str, t0: datetime
         result['supporting_evidence'] = candidate_info.get('supporting_evidence', [])
         result['missing_evidence'] = candidate_info.get('missing_evidence', [])
         result['conflicting_evidence'] = candidate_info.get('conflicting_evidence', [])
+        # 原因码以候选判定为准（gate 原因不含 SOFA-2 器官来源，可能不一致）
+        result['reason'] = candidate_info.get('reason_code')
+        result['diagnosis_tier'] = candidate_info.get('diagnosis_tier')
+        result['diagnosis_conflict'] = candidate_info.get('diagnosis_conflict')
+        result['shock_signal'] = candidate_info.get('shock_signal')
     except Exception as e:
+        # 引擎异常不得降级 not_candidate 静默踢出分母: pending + error_code，
+        # 严格分项据此抑制完成率，待人工复核
         logger.warning("Candidate engine failed for sc_pid=%s: %s", sc_pid, e, exc_info=True)
-        result['candidate_info'] = {'candidate_status': 'not_candidate', 'is_septic_shock_candidate': False}
-        result['candidate_status'] = 'not_candidate'
-        result['is_septic_shock_candidate'] = False
-        result['candidate_pathways'] = []
-        result['candidate_reasons'] = []
+        result['candidate_info'] = {
+            'candidate_status': 'pending_review',
+            'is_septic_shock_candidate': True,
+            'candidate_pathways': ['engine_error'],
+            'candidate_reasons': ['候选引擎异常，需人工复核'],
+            'missing_evidence': ['candidate_engine_error'],
+            'error_code': 'CANDIDATE_ENGINE_ERROR',
+        }
+        result['candidate_status'] = 'pending_review'
+        result['is_septic_shock_candidate'] = True
+        result['candidate_pathways'] = ['engine_error']
+        result['candidate_reasons'] = ['候选引擎异常，需人工复核']
         result['clinical_confirmation_status'] = 'insufficient'
         result['supporting_evidence'] = []
-        result['missing_evidence'] = []
+        result['missing_evidence'] = ['candidate_engine_error']
         result['conflicting_evidence'] = []
 
     return result

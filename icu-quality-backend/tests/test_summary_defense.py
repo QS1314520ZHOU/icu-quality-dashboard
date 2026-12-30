@@ -28,7 +28,8 @@ def _icu05_row(**over):
 def _strict_row(**over):
     row = _icu05_row(
         numerator=7, denominator=10, value=70.0,
-        strictDenominator=10, formalCompleted=7, formalIncomplete=3,
+        strictDenominator=10, formalCompleted=7, formalIncomplete=2,
+        unknownCompletion=1,
         pendingReview=4, notEvaluable=2, dataMissing=1,
         rawDenominator=17, denominatorComplete=True,
         formalRate=70.0, rateStatus="ok", ruleVersion="TEST-v1",
@@ -108,6 +109,7 @@ def test_strict_zero_denominator_not_evaluable():
     defended = defend_summary_row(_strict_row(
         numerator=0, denominator=0, value=0,
         strictDenominator=0, formalCompleted=0, formalIncomplete=0,
+        unknownCompletion=0,
         formalRate=None, rateStatus="not_evaluable_zero_denominator",
     ))
     assert defended["value"] is None
