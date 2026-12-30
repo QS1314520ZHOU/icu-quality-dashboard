@@ -6,12 +6,13 @@ ICU-05 正式状态分类（严格口径）。
 PENDING_REVIEW / EXCLUDED / UNKNOWN 均不计入正式分母。
 
 状态语义（任务书阶段 D）：
-- INCLUDED:        明确符合正式纳入条件
-- EXCLUDED:        明确不符合正式纳入条件（含人工排除、not_candidate）
+- INCLUDED:        明确符合正式纳入条件（含阳性感染诊断硬门槛）
+- EXCLUDED:        明确不符合正式纳入条件（含人工排除、not_candidate、无感染诊断）
 - PENDING_REVIEW:  证据不足 / 诊断冲突 / 无法判断
 - UNKNOWN:         状态缺失、异常、无法识别 —— 不得默认纳入
 
-no_history 仅为数据缺失标记，不单独决定状态；仍走 I1/I2/I3。
+硬门槛：无阳性感染诊断（diagnosis_matched≠True）一律 EXCLUDED，不进正式分母。
+no_history 仅表示 diagnosisHistoryList 缺失，同样不进分母。
 """
 from __future__ import annotations
 
@@ -31,6 +32,24 @@ FORMAL_STATUSES = (
 
 # 与 candidate_rules 一致的明确纳入候选状态
 _INCLUDED_CAND = ("high_probability", "probable")
+
+
+def has_infection_diagnosis(patient: Any) -> bool:
+    """硬门槛：前五条诊断中须有阳性感染诊断（diagnosis_matched=True）。
+
+    查找位置：patient / v3 / v3.gate / v3.diagnosis_selection / diagnosis_selection。
+    缺失、no_history、仅否定、未命中关键词 → False（不进正式分母）。
+    """
+    if not isinstance(patient, dict):
+        return False
+    v3 = patient.get("v3") if isinstance(patient.get("v3"), dict) else {}
+    gate = v3.get("gate") if isinstance(v3.get("gate"), dict) else {}
+    sel = v3.get("diagnosis_selection") if isinstance(v3.get("diagnosis_selection"), dict) else {}
+    top_sel = patient.get("diagnosis_selection") if isinstance(patient.get("diagnosis_selection"), dict) else {}
+    for src in (patient, v3, gate, sel, top_sel):
+        if src.get("diagnosis_matched") is True:
+            return True
+    return False
 
 
 def _gate_or_v3(v3: dict) -> dict:
@@ -119,8 +138,13 @@ def classify_formal_status(patient: Dict[str, Any]) -> Tuple[str, List[str]]:
         # 冲突优先：不直接 INCLUDED
         return FORMAL_PENDING, reasons or ["diagnosis_conflict"]
 
+    # 硬门槛：无阳性感染诊断一律不进正式分母
+    if not has_infection_diagnosis(patient):
+        reasons.append("no_infection_diagnosis")
+        return FORMAL_EXCLUDED, reasons
+
     reasons.append(f"candidate_{cand}")
-    # no_history 仅附注，不改变状态
+    # no_history 仅附注；有阳性感染诊断时仍可 INCLUDED
     status_meta = sel.get("diagnosis_status")
     if status_meta == "no_history":
         reasons.append("no_history_flag_only")
@@ -137,6 +161,7 @@ def summarize_formal_status(patients: List[Dict[str, Any]]) -> Dict[str, Any]:
         "no_history_count": 0,
         "manual_excluded_count": 0,
         "diagnosis_conflict_count": 0,
+        "no_infection_diagnosis_count": 0,
     }
     per_patient = []
     for p in patients or []:
@@ -155,6 +180,8 @@ def summarize_formal_status(patients: List[Dict[str, Any]]) -> Dict[str, Any]:
             counts["manual_excluded_count"] += 1
         if "diagnosis_conflict" in reasons:
             counts["diagnosis_conflict_count"] += 1
+        if "no_infection_diagnosis" in reasons:
+            counts["no_infection_diagnosis_count"] += 1
         per_patient.append({"status": status, "reasons": reasons})
     return {**counts, "per_patient": per_patient}
 

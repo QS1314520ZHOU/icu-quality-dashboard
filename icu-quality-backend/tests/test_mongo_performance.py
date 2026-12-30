@@ -260,27 +260,34 @@ class TestConcurrencyControl:
         # 测试获取锁
         task_name = "test_concurrent_task"
 
-        # 由于没有数据库连接，测试会跳过
+        # 由于没有数据库连接，测试会跳过（db 句柄不代表可达，须 ping）
         if mgr.db is None:
             pytest.skip("No database connection")
+        try:
+            mgr.db.command("ping")
+        except Exception:
+            pytest.skip("Cannot connect to database")
 
-        # 获取锁
-        result1 = mgr.acquire_lock(task_name)
-        assert result1, "Should acquire lock"
+        # 不预先 ensure_scheduler_collections()：acquire_lock 须自愈
+        # 建 task_name 唯一索引，全新隔离库也应互斥（回归覆盖）。
+        try:
+            # 获取锁
+            result1 = mgr.acquire_lock(task_name)
+            assert result1, "Should acquire lock"
 
-        # 尝试再次获取（应该失败）
-        result2 = mgr.acquire_lock(task_name)
-        assert not result2, "Should not acquire lock twice"
+            # 尝试再次获取（应该失败）
+            result2 = mgr.acquire_lock(task_name)
+            assert not result2, "Should not acquire lock twice"
 
-        # 释放锁
-        mgr.release_lock(task_name)
+            # 释放锁
+            mgr.release_lock(task_name)
 
-        # 再次获取（应该成功）
-        result3 = mgr.acquire_lock(task_name)
-        assert result3, "Should acquire lock after release"
-
-        # 清理
-        mgr.release_lock(task_name)
+            # 再次获取（应该成功）
+            result3 = mgr.acquire_lock(task_name)
+            assert result3, "Should acquire lock after release"
+        finally:
+            # 清理：断言失败也不留锁污染后续运行
+            mgr.release_lock(task_name)
 
 
 if __name__ == "__main__":

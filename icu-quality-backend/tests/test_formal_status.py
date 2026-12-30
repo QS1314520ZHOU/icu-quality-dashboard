@@ -17,7 +17,7 @@ def _p(**kw):
     base = {
         "candidate_status": None,
         "candidate_pathways": [],
-        "v3": {},
+        "v3": {"diagnosis_selection": {"diagnosis_matched": True}},
         "excluded": False,
     }
     base.update(kw)
@@ -73,21 +73,41 @@ class TestFormalStatus:
         st, r = classify_formal_status(
             _p(
                 candidate_status="high_probability",
-                v3={"gate": {"diagnosis_conflict": True}},
+                v3={
+                    "diagnosis_selection": {"diagnosis_matched": True},
+                    "gate": {"diagnosis_conflict": True},
+                },
             )
         )
         assert st == FORMAL_PENDING
         assert "diagnosis_conflict" in r
 
-    def test_no_history_not_excluded_by_itself(self):
+    def test_no_infection_diagnosis_excluded(self):
+        """硬门槛：无阳性感染诊断一律不进分母。"""
+        st, r = classify_formal_status(
+            _p(
+                candidate_status="high_probability",
+                v3={"diagnosis_selection": {"diagnosis_matched": False}},
+            )
+        )
+        assert st == FORMAL_EXCLUDED
+        assert "no_infection_diagnosis" in r
+
+    def test_no_history_excluded_by_hard_gate(self):
         st, r = classify_formal_status(
             _p(
                 candidate_status="high_probability",
                 v3={"diagnosis_selection": {"diagnosis_status": "no_history"}},
             )
         )
+        assert st == FORMAL_EXCLUDED
+        assert "no_infection_diagnosis" in r
+
+    def test_included_requires_infection_dx_on_top_level(self):
+        st, _ = classify_formal_status(
+            _p(candidate_status="high_probability", diagnosis_matched=True, v3={})
+        )
         assert st == FORMAL_INCLUDED
-        assert "no_history_flag_only" in r
 
     def test_no_history_insufficient_still_pending_path(self):
         # 无 history 且候选为 pending → 仍 pending，不是 EXCLUDED
@@ -122,6 +142,18 @@ class TestFormalStatus:
         assert s["formal_pending_count"] == 3
         assert s["formal_excluded_count"] == 1
         assert s["formal_unknown_count"] == 1
+
+    def test_summary_counts_no_infection_dx(self):
+        pats = [
+            _p(
+                candidate_status="high_probability",
+                v3={"diagnosis_selection": {"diagnosis_matched": False}},
+            ),
+            _p(candidate_status="high_probability"),
+        ]
+        s = summarize_formal_status(pats)
+        assert s["formal_included_count"] == 1
+        assert s["no_infection_diagnosis_count"] == 1
 
     def test_den_equals_included_only(self):
         pats = [

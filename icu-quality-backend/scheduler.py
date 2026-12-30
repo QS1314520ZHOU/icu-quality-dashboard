@@ -8,6 +8,11 @@
 - task_id 使用 uuid.uuid4().hex 保证全局唯一
 - heartbeat_at 用于检测僵尸任务
 - DuplicateKeyError 时返回 False（失败关闭）
+- acquire_lock 先自愈确保锁集合 task_name 唯一索引存在再 upsert：
+  锁的互斥完全依赖该唯一索引（无索引时第二次 upsert 会插入重复锁
+  并误报成功），不能只依赖启动时 ensure_scheduler_collections()
+  （异步线程执行、失败被吞、daily/auto_fix 路径不保证已建）。
+  索引建不出来（如已有重复锁文档）时失败关闭，绝不无索引抢锁。
 """
 import logging
 import traceback
@@ -36,6 +41,19 @@ def _get_scheduler_db():
     return None
 
 
+def _ensure_lock_index(db):
+    """确保锁集合 task_name 唯一索引存在（幂等，索引规格唯一出处）。
+
+    已存在同规格索引时 create_index 为无操作；集合里已有重复
+    task_name 文档时抛错，由调用方决定失败关闭还是仅记日志。
+    """
+    db[LOCK_COLLECTION].create_index(
+        [("task_name", 1)],
+        unique=True,
+        background=True,
+    )
+
+
 def ensure_scheduler_collections():
     """创建调度相关集合索引（幂等）。"""
     db = _get_scheduler_db()
@@ -57,11 +75,7 @@ def ensure_scheduler_collections():
             background=True,
         )
         # 运行锁索引
-        db[LOCK_COLLECTION].create_index(
-            [("task_name", 1)],
-            unique=True,
-            background=True,
-        )
+        _ensure_lock_index(db)
         logger.info("[scheduler] Collections and indexes ensured")
     except Exception as e:
         logger.error("[scheduler] Failed to ensure collections: %s", e)
@@ -98,6 +112,18 @@ class SchedulerManager:
         if self.db is None:
             logger.warning("[scheduler] No DB available, cannot acquire lock")
             return False  # 失败关闭：无DB时不允许执行
+
+        # 自愈建唯一索引：互斥依赖它，不能假设启动 ensure 已成功。
+        # 每次 acquire 调用一次幂等 create_index（抢锁频率低，可接受）；
+        # 建不出来说明无索引保护（如已有重复锁文档需人工去重），
+        # 失败关闭，绝不无索引 upsert 插入重复锁。
+        try:
+            _ensure_lock_index(self.db)
+        except Exception as e:
+            logger.error(
+                "[scheduler] Cannot ensure unique lock index for %s, "
+                "refuse to acquire without it: %s", task_name, e)
+            return False
 
         try:
             now = datetime.utcnow()
